@@ -24,14 +24,17 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 首次运行会自动完成：
 
 1. 检测本机系统代理/VPN，并探测各下载源；
-2. 下载便携 Python 3.13.18（约 22 MB，含 Tk 与 pip）并做 SHA-256 校验；
-3. 从自动选出的 PyPI 镜像安装依赖（约 2.3 GB，主要是 CUDA 库）；
-4. 下载 `config.json` 里配置的 Whisper 模型（默认 `large-v3-turbo`，约 1.7 GB）；
-5. 启动桌面悬浮字幕窗。
+2. **自动识别 NVIDIA GPU 与显存**：有 N 卡则装 GPU 依赖；无 N 卡则走 CPU-only 依赖 + `small` 模型（约 0.85 GB 总下载，不需要 nvidia-* 2GB 包）；
+3. 下载便携 Python 3.13.18（约 22 MB，含 Tk 与 pip）并做 SHA-256 校验；
+4. 从自动选出的 PyPI 镜像安装依赖（GPU 约 2.3 GB / CPU-only 约 0.4 GB）；
+5. 下载首次模型：NVIDIA 显存 ≥6 GB → `large-v3-turbo`（约 1.7 GB）；4–6 GB → `medium`；<4 GB/未知 → `small`；无 N 卡 → `small`（约 0.45 GB）；
+6. 启动桌面悬浮字幕窗。
 
-首次总下载约 **4 GB**，视网络需要几分钟；之后启动只需几秒。**模型与配置在应用目录**，**Python 运行时在 `%LOCALAPPDATA%\EdgeLiveTranslator\runtime`**（可设 `LSA_RUNTIME_DIR` 改位置）。
+首次总下载：**有 NVIDIA GPU 约 4 GB**（Python 22 MB + GPU 依赖 ~2.3 GB + large 模型 1.7 GB）；**无 NVIDIA/CPU-only 约 0.85 GB**（CPU 依赖 ~0.40 GB + small 0.45 GB）。视网络需要几分钟；之后启动只需几秒。**模型与配置在应用目录**，**Python 运行时在 `%LOCALAPPDATA%\EdgeLiveTranslator\runtime`**（可设 `LSA_RUNTIME_DIR` 改位置）。
 
-- 想先下小模型：先把 `config.json` 的 `whisper_model` 改成 `small` 再首次运行；以后再改回 `large-v3-turbo` 并运行 `Start.bat` 会自动补下。
+- 想自己指定模型：改 `config.json` 的 `whisper_model`，或 `-Model small`（写入 config）；以后再改回 `large-v3-turbo` 并运行 `Start.bat` 会自动补下。
+- 强制 CPU 模式（即使有 N 卡）：`powershell -File portable\bootstrap.ps1 -CpuOnly` 或 `Start.bat` 前设置 `$env:LSA_FORCE_CPU=1`（目前用参数；详见 docs/PORTABLE.md）。
+- 已有 `config.json` 时尊重其中 `whisper_model`，不会因换机器自动改；无 N 卡却留大模型会打印警告。
 - 想在 Edge 页面内显示字幕（扩展模式）：运行 **`Start-Server.bat`**，然后按下面「浏览器扩展版」加载扩展。
 - 下载源、代理/VPN、断点重试、故障排查见 [docs/PORTABLE.md](docs/PORTABLE.md)。
 - 需要自己的 Python 环境 / 开发调试：见下面的「开发/手动运行」。

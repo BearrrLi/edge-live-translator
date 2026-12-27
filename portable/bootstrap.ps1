@@ -9,9 +9,11 @@ param(
     [switch]$Server,
     [switch]$DryRun,
     [switch]$SkipModel,
+    [Switch]$CpuOnly,
     [string]$Model = ""
 )
 
+if ($env:LSA_FORCE_CPU -eq '1') { $CpuOnly = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
@@ -23,6 +25,11 @@ $script:Python = Join-Path (Join-Path $script:Runtime 'python') 'python.exe'
 $script:Models = Join-Path $script:Root 'models'
 $script:Ua = 'EdgeLiveTranslator-Portable/1.0'
 $script:WebProxy = $null
+$script:HasNvidia = $false
+$script:GpuName = ''
+$script:GpuMemMB = 0
+$script:UseCuda = $false
+$script:RequirementFile = 'requirements.txt'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 
@@ -49,6 +56,46 @@ $script:HF_SOURCES = @(
 
 function Write-Step([string]$Message) {
     Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message)
+}
+
+function Get-HardwareInfo {
+    $smiPath = $null
+    $cmd = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $smiPath = $cmd.Source }
+    if (-not $smiPath) {
+        foreach ($p in @('C:\Windows\System32\nvidia-smi.exe', 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
+            if (Test-Path -LiteralPath $p) { $smiPath = $p; break }
+        }
+    }
+    if ($smiPath) {
+        try {
+            $out = @(& $smiPath --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
+                $name = ''; $mb = 0
+                foreach ($line in $out) {
+                    $parts = ([string]$line) -split ','
+                    if ($parts.Count -ge 2) {
+                        $m = 0
+                        try { $m = [int]$parts[1].Trim() } catch { $m = 0 }
+                        if ($m -gt $mb) { $mb = $m; $name = $parts[0].Trim() }
+                    }
+                }
+                if ($name) { return [pscustomobject]@{ HasNvidia=$true; Name=$name; VramMB=$mb; Source='nvidia-smi' } }
+            }
+        } catch {}
+    }
+    try {
+        $v = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' })
+        if ($v.Count -gt 0) { return [pscustomobject]@{ HasNvidia=$true; Name=[string]$v[0].Name; VramMB=0; Source='WMI' } }
+    } catch {}
+    return [pscustomobject]@{ HasNvidia=$false; Name=''; VramMB=0; Source='none' }
+}
+
+function Choose-DefaultModel {
+    if (-not $script:UseCuda) { return 'small' }
+    if ($script:GpuMemMB -ge 6000) { return 'large-v3-turbo' }
+    if ($script:GpuMemMB -ge 4000) { return 'medium' }
+    return 'small'
 }
 
 function Format-ProxyDisplay([string]$Url) {
@@ -179,8 +226,34 @@ function Download-File([string]$Url, [string]$Destination) {
 function Ensure-Config {
     $cfg = Join-Path $script:Root 'config.json'
     if (-not (Test-Path -LiteralPath $cfg)) {
-        Copy-Item -LiteralPath (Join-Path $script:Root 'config.example.json') -Destination $cfg
-        Write-Step '已创建 config.json（默认 large-v3-turbo；想下小模型可先把 whisper_model 改成 small）。'
+        $obj = Get-Content -LiteralPath (Join-Path $script:Root 'config.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $obj.whisper_model = (Choose-DefaultModel)
+        $txt = $obj | ConvertTo-Json -Depth 12
+        [System.IO.File]::WriteAllText($cfg, $txt, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Step ('已创建 config.json；按硬件自动选定首次模型：' + $obj.whisper_model + '。')
+        if (-not $script:UseCuda) {
+            Write-Step '未启用 NVIDIA GPU：CPU int8 模式，默认选 small 保速度；可在 config.json 改 whisper_model。'
+        } elseif ($script:GpuMemMB -gt 0) {
+            Write-Step ('NVIDIA GPU 显存约 ' + $script:GpuMemMB + ' MB → 默认模型 ' + $obj.whisper_model + '。')
+        }
+    }
+    if ($Model) {
+        try {
+            $obj = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$obj.whisper_model -ne $Model) {
+                $obj.whisper_model = $Model
+                $txt = $obj | ConvertTo-Json -Depth 12
+                [System.IO.File]::WriteAllText($cfg, $txt, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Step ('按 -Model 把 config.json 的 whisper_model 设为 ' + $Model + '。')
+            }
+        } catch { Write-Step ('无法把 -Model 写入 config.json：' + $_.Exception.Message) }
+    } elseif (-not $script:UseCuda) {
+        try {
+            $cur = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$cur.whisper_model -match 'medium|large') {
+                Write-Step ('警告：config.json 的 whisper_model=' + $cur.whisper_model + '，但当前无 NVIDIA GPU（或 -CpuOnly）；CPU 上会很慢。建议改为 small（或删除 config.json 重新自动选择，或加 -Model small）。')
+            }
+        } catch {}
     }
     $sec = Join-Path $script:Root 'secrets.json'
     if (-not (Test-Path -LiteralPath $sec)) {
@@ -198,7 +271,7 @@ function Get-ConfiguredModel {
             if ($cfg.whisper_model) { return [string]$cfg.whisper_model }
         }
     } catch {}
-    return 'large-v3-turbo'
+    return (Choose-DefaultModel)
 }
 
 function Ensure-PythonRuntime {
@@ -236,17 +309,19 @@ function Ensure-PythonRuntime {
 }
 
 function Ensure-Dependencies {
-    $req = Join-Path $script:Root 'requirements.txt'
-    if (-not (Test-Path -LiteralPath $req)) { throw '缺少 requirements.txt' }
+    $reqName = $script:RequirementFile
+    $req = Join-Path $script:Root $reqName
+    if (-not (Test-Path -LiteralPath $req)) { throw ('缺少 ' + $reqName) }
     $reqHash = (Get-FileHash -LiteralPath $req -Algorithm SHA256).Hash.ToUpperInvariant()
     $marker = Join-Path $script:Runtime '.requirements.sha256'
     $installed = ''
     if (Test-Path -LiteralPath $marker) { $installed = (Get-Content -LiteralPath $marker -Raw).Trim().ToUpperInvariant() }
-    if ($installed -eq $reqHash) { Write-Step 'Python 依赖已安装（requirements.txt 未变化）。'; return }
+    $reqStamp = $reqName + '|' + $reqHash
+    if ($installed -eq $reqStamp) { Write-Step ('Python 依赖已安装（' + $reqName + ' 未变化）。'); return }
     $best = Select-BestSource 'PyPI 镜像' $script:PIP_SOURCES
     $ordered = @($best) + @($script:PIP_SOURCES | Where-Object { $_.Name -ne $best.Name })
     $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
-    Write-Step '安装 Python 依赖（约 2 GB；首次可能需要几分钟）...'
+    if ($script:UseCuda) { Write-Step ('安装 GPU 依赖 ' + $reqName + '（约 2.3 GB；首次可能需要几分钟）...') } else { Write-Step ('安装 CPU-only 依赖 ' + $reqName + '（不含 CUDA 库，体积小很多）...') }
     $ok = $false
     foreach ($cand in $ordered) {
         Write-Step ('pip 使用镜像：' + $cand.Name)
@@ -255,7 +330,7 @@ function Ensure-Dependencies {
         Write-Step ('该 pip 镜像安装失败（exit ' + $LASTEXITCODE + '）；换下一个。')
     }
     if (-not $ok) { throw 'Python 依赖安装失败（所有 PyPI 镜像都失败）。' }
-    Set-Content -LiteralPath $marker -Value $reqHash -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath $marker -Value $reqStamp -Encoding ASCII -NoNewline
     Write-Step 'Python 依赖安装完成。'
 }
 
@@ -288,13 +363,27 @@ try {
     Write-Step ('应用目录：' + $script:Root)
     $proxyInfo = Get-ProxyInfo
     Set-ProxyEnv $proxyInfo
+    $hw = Get-HardwareInfo
+    $script:HasNvidia = $hw.HasNvidia; $script:GpuName = $hw.Name; $script:GpuMemMB = $hw.VramMB
+    $script:UseCuda = $script:HasNvidia -and (-not $CpuOnly)
+    $script:RequirementFile = if ($script:UseCuda) { 'requirements.txt' } else { 'requirements-cpu.txt' }
+    if ($CpuOnly) { Write-Step '已按 -CpuOnly 强制 CPU 模式。' }
+    if ($script:HasNvidia) {
+        $modeText = if ($script:UseCuda) { 'GPU 模式' } else { 'CPU 模式（已强制）' }
+        Write-Step ('检测到 NVIDIA GPU：' + $script:GpuName + '，显存 ' + $script:GpuMemMB + ' MB → ' + $modeText + '；硬件默认模型：' + (Choose-DefaultModel))
+    } else {
+        Write-Step '未检测到 NVIDIA GPU → CPU 模式；将安装 CPU-only 依赖并使用 small 模型（若已有 config 则尊重其中设置）。'
+    }
+    Write-Step ('依赖清单：' + $script:RequirementFile)
     if ($DryRun) {
         Write-Step 'DryRun：仅探测下载源，不下载、不安装、不启动。'
         [void](Select-BestSource 'Python 运行时' $script:PY_SOURCES)
         [void](Select-BestSource 'PyPI 镜像' $script:PIP_SOURCES)
         [void](Select-BestSource 'Hugging Face' $script:HF_SOURCES)
         $m = Get-ConfiguredModel
-        Write-Step ('DryRun 完成。模型配置：' + $m)
+        $def = Choose-DefaultModel
+        Write-Step ('DryRun 完成。当前 config 模型：' + $m + '；按硬件默认模型：' + $def)
+        if ((-not $script:UseCuda) -and ($m -match 'medium|large') -and (-not $Model)) { Write-Step ('注意：CPU 模式下 config 模型 ' + $m + ' 会很慢；可改 small，或删除 config.json 重跑（会按硬件自动选），或加 -Model small。') }
         exit 0
     }
     Ensure-Config

@@ -1,0 +1,13 @@
+# CPU-only runtime requirements (no NVIDIA CUDA wheels).
+# Used by portable/bootstrap.ps1 when no NVIDIA GPU is detected (or -CpuOnly).
+faster-whisper>=1.2.1
+av>=11,<19
+websockets>=17.0
+openai>=1.40,<4
+numpy>=1.24
+soundcard>=0.4.6
+comtypes>=1.4
+pycaw>=20240210
+psutil>=5.9
+opencc-python-reimplemented>=0.1.7
+Pillow>=10.0

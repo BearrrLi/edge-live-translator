@@ -17,15 +17,35 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 - 扩展：AudioWorklet 采集并回放原声；后端未启动时不启动 tabCapture，只亮 `!` 角标
 - **Windows GPU 调度优先级**：ASR 进程 `BELOW_NORMAL`，不抢占视频硬解/合成（默认启用）
 
-## 环境
+# 轻量便携版（推荐）
 
-- Windows 11（在 Windows 11 26100 / Edge 159 上验证）
-- Python 3.10+（在 3.13 上测试）
-- Microsoft Edge
-- 可选：NVIDIA GPU + CUDA（实测 RTX 4060 Laptop，CUDA float16；无 GPU 时可用 CPU/small 模型）
-- 可选：Ollama + HY-MT1.5-1.8B（本地翻译）
+**不需要先装 Python 或模型。** 下载本仓库 ZIP → 解压到一个可写目录（桌面、D盘、`downloads` 等，别放 `Program Files`）→ 双击 **`Start.bat`**。
 
-## 快速开始
+首次运行会自动完成：
+
+1. 检测本机系统代理/VPN，并探测各下载源；
+2. 下载便携 Python 3.13.18（约 22 MB，含 Tk 与 pip）并做 SHA-256 校验；
+3. 从自动选出的 PyPI 镜像安装依赖（约 2.3 GB，主要是 CUDA 库）；
+4. 下载 `config.json` 里配置的 Whisper 模型（默认 `large-v3-turbo`，约 1.7 GB）；
+5. 启动桌面悬浮字幕窗。
+
+首次总下载约 **4 GB**，视网络需要几分钟；之后启动只需几秒。**模型与配置在应用目录**，**Python 运行时在 `%LOCALAPPDATA%\EdgeLiveTranslator\runtime`**（可设 `LSA_RUNTIME_DIR` 改位置）。
+
+- 想先下小模型：先把 `config.json` 的 `whisper_model` 改成 `small` 再首次运行；以后再改回 `large-v3-turbo` 并运行 `Start.bat` 会自动补下。
+- 想在 Edge 页面内显示字幕（扩展模式）：运行 **`Start-Server.bat`**，然后按下面「浏览器扩展版」加载扩展。
+- 下载源、代理/VPN、断点重试、故障排查见 [docs/PORTABLE.md](docs/PORTABLE.md)。
+- 需要自己的 Python 环境 / 开发调试：见下面的「开发/手动运行」。
+
+### 首次运行时的代理/VPN
+
+- 下载与 API 都会优先使用已有的 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；没有的话自动读取 Windows「系统代理」（`ProxyEnable/ProxyServer`，Clash/V2Ray 等的系统代理模式），并设置给 Python 子进程。
+- **TUN 模式**不需要代理变量，直连即可；自动选源同样能用。
+- `desktop/main.py` 和 `server/server.py` 启动时也会把 Windows 系统代理转成环境变量（`core/net.py`），因此 DeepSeek 请求也能走 VPN 系统代理；启动日志会显示 `检测到系统代理：http://…`。
+- PAC 自动配置脚本不是本 bootstrap 的重点；如果 VPN 用 PAC 且自动选源失败，在 VPN 客户端开「系统代理/全局代理」，或手动设置 `HTTPS_PROXY`。
+
+## 开发/手动运行（已有 Python 环境）
+
+环境：Windows 11（实测 26100 / Edge 159）、Python 3.10+（测试 3.13）、Microsoft Edge；可选 NVIDIA GPU + CUDA（RTX 4060 Laptop / float16），无 GPU 可回退 CPU。
 
 ```powershell
 git clone https://github.com/BearrrLi/edge-live-translator.git
@@ -37,38 +57,24 @@ python -m venv .venv
 
 Copy-Item config.example.json config.json
 Copy-Item secrets.example.json secrets.json
-# 在 secrets.json 填 deepseek_api_key，或设置环境变量：
-# $env:DEEPSEEK_API_KEY = "sk-..."
-```
-
-首次下载 Whisper 模型若直连 Hugging Face 慢，可先在当前 PowerShell 设置：
-
-```powershell
-$env:HF_ENDPOINT = "https://hf-mirror.com"
-$env:HF_HUB_DISABLE_XET = "1"
-$env:HF_HUB_DOWNLOAD_TIMEOUT = "300"
-```
-
-### 桌面版（推荐）
-
-```powershell
+# 在 secrets.json 填 deepseek_api_key，或设置环境变量 $env:DEEPSEEK_API_KEY = "sk-..."
 desktop\start_desktop.bat
 ```
 
-1. 首次启动会把 `config.json` 指定的模型下载到 `models/`（默认示例为 `large-v3-turbo`；纯 CPU 建议用 `small`）。
-2. 屏幕底部出现悬浮字幕窗，单击顶部横线打开设置。
-3. 在「音频来源」选择 **Edge 标签页（浏览器扩展）**，按「在 Edge 加载扩展」小节装好扩展，再点一下工具栏的 **Edge Live Translator** 图标开始（点一下开始，再点一下停止）。
-   - 该模式由桌面端接收扩展音频，**不要**再启动 `start_server.bat`（两者都占用 8765 端口）。
-4. 也可以直接选耳机/扬声器 loopback 或某个应用，不需要扩展。
+首次下载模型若直连 Hugging Face 慢，可设 `HF_ENDPOINT=https://hf-mirror.com`、`HF_HUB_DISABLE_XET=1`、`HF_HUB_DOWNLOAD_TIMEOUT=300`。
 
-悬浮窗：拖顶部横线移动，拖四角缩放；平时点击穿透。单击顶部横线打开设置，左下角齿轮进详细配置（字幕更新方式、束宽、VAD、目标语言、场景提示词等），右上角线关机。设置会保存到 `desktop/settings.json` 与 `config.json`，**API Key 写入 `secrets.json`**（都已被 `.gitignore` 忽略）。
+### 桌面版用法
+
+1. 启动后屏幕底部出现悬浮字幕窗。
+2. 单击顶部横线打开设置；「音频来源」可选 **Edge 标签页（浏览器扩展）**、系统/耳机 loopback、麦克风、单个应用。选 Edge 标签页时，不需要启动 `server.py`（会占用同一 8765 端口）；装好扩展后点工具栏 **Edge Live Translator** 图标开始/停止。
+3. 拖顶部横线移动、拖四角缩放；平时点击穿透；右上角线退出。详细设置里有字幕更新方式（整句/实时）、束宽、VAD、目标语言、场景提示词等。设置保存在 `desktop/settings.json` / `config.json`，API Key 写入 `secrets.json`（均被 `.gitignore` 忽略）。
 
 ### 浏览器扩展版
 
-1. 运行 `start_server.bat`（或 `.venv\Scripts\python.exe server\server.py`），看到 `Listening on ws://127.0.0.1:8765`。
-2. Edge 打开 `edge://extensions` → 打开「开发人员模式」→「加载解压缩的扩展」→ 选择本仓库的 `extension/` 目录。
-3. 打开有声音的网页并播放，点工具栏的 **Edge Live Translator** 图标（点一下开始，再点一下停止；换页后再点一次即可切换）。
-4. 字幕会叠加在页面底部。网页全屏会遮住扩展字幕；需要全屏请用桌面版。
+1. 运行 `Start-Server.bat`（开发环境：`start_server.bat`），看到 `Listening on ws://127.0.0.1:8765`。
+2. Edge 打开 `edge://extensions` → 打开「开发人员模式」→「加载解压缩的扩展」→ 选择本仓库 `extension/` 目录。
+3. 打开有声音的网页并播放，点工具栏 **Edge Live Translator** 图标（点一下开始，再点一下停止；换页后再点一次）。
+4. 字幕叠加在页面底部；网页全屏会遮住扩展字幕，需要全屏请用桌面版。
 
 ## GPU 调度优先级（为什么字幕不再拖卡视频）
 

@@ -144,6 +144,7 @@ from core.languages import (  # noqa: E402
     normalize_source_languages,
     should_simplify,
 )
+from core.net import apply_system_proxy  # noqa: E402
 from core.prompts import (  # noqa: E402
     SIMPLIFIED_CHINESE_NOTE,
     SYSTEM_PROMPT,

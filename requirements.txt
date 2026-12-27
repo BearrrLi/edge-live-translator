@@ -1,0 +1,20 @@
+faster-whisper>=1.2.1
+# PyAV 19 removed the metadata_errors argument to av.open (v19.0.0 "Major" in
+# the PyAV changelog). faster-whisper still passes it in faster_whisper/audio.py,
+# so with an unbounded av a fresh install resolves to PyAV 19 and every
+# faster_whisper.audio.decode_audio call raises
+# "TypeError: open() got an unexpected keyword argument 'metadata_errors'".
+# Upstream guards on av.__version__ < 19, but that fix is on master only -- the
+# newest release is still 1.2.1 -- so cap av below 19 until one carries it.
+av>=11,<19
+websockets>=17.0
+openai>=1.40,<4
+numpy>=1.24
+soundcard>=0.4.6
+comtypes>=1.4
+pycaw>=20240210
+psutil>=5.9
+opencc-python-reimplemented>=0.1.7
+Pillow>=10.0
+nvidia-cublas-cu12>=12.5
+nvidia-cudnn-cu12>=9.0

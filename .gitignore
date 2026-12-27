@@ -1,0 +1,34 @@
+# Python / env
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Models and runtime secrets
+models/
+config.json
+secrets.json
+desktop/settings.json
+
+# Logs / local artifacts
+*.log
+logs/
+desktop/run_log.txt
+desktop/run_err.txt
+debug_audio.wav
+*.wav.tmp
+debug_segments/
+.tmp/
+.pytest_cache/
+.mypy_cache/
+
+# Not part of the public source package
+HANDOFF.md
+AGENTS.md
+测试资源/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Edge Live Translator",
+  "version": "1.0.0",
+  "description": "Capture the current tab's audio, transcribe it locally with faster-whisper, and show DeepSeek-translated subtitles.",
+  "permissions": [
+    "tabCapture",
+    "activeTab",
+    "offscreen",
+    "scripting",
+    "storage"
+  ],
+  "action": {
+    "default_title": "Edge Live Translator（点一下开始 / 再点停止）"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

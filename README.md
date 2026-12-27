@@ -1,0 +1,126 @@
+# Edge Live Translator
+
+Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster-whisper** 做语音识别，**DeepSeek API**（或本地 Ollama 模型）做翻译，以桌面悬浮窗或 Edge 网页内字幕的形式显示。
+
+支持 **Edge 标签页音频、系统/耳机回环、麦克风、单个应用音频**，可多选中文 / English / 日本語 / 한국어 逐句识别；有「整句更新」和「实时前缀草稿」两种字幕更新方式。
+
+> 本仓库包含一项针对 Windows 的 GPU 调度修复：保留 Edge 的硬件加速与视频硬解码，只把 ASR 进程的 GPU 调度优先级设为 `BELOW_NORMAL`。在真实 Edge 上把「字幕更新时掉帧」从整句 10–12 帧 / 实时 79 帧（>50ms）降到 **0**，详见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
+
+## 功能
+
+- 本地 Whisper ASR（`faster-whisper` / CTranslate2，GPU float16；可回退 CPU int8）
+- DeepSeek 流式翻译，或本地 Ollama（HY-MT1.5-1.8B）翻译；中文源↔中文目标自动跳过翻译
+- **桌面悬浮字幕**：可移动 / 缩放 / 点击穿透，整句或实时草稿（0.8s 前缀）
+- **Edge 扩展内字幕**：直接叠加在网页上（Manifest V3）
+- 音频来源可选 Edge 标签页（browser tabCapture）、扬声器/耳机 loopback、麦克风、单个应用
+- 设置面板：识别语言多选、目标语言、字幕更新方式、字号/透明度/框体样式、翻译场景等
+- 扩展：AudioWorklet 采集并回放原声；后端未启动时不启动 tabCapture，只亮 `!` 角标
+- **Windows GPU 调度优先级**：ASR 进程 `BELOW_NORMAL`，不抢占视频硬解/合成（默认启用）
+
+## 环境
+
+- Windows 11（在 Windows 11 26100 / Edge 159 上验证）
+- Python 3.10+（在 3.13 上测试）
+- Microsoft Edge
+- 可选：NVIDIA GPU + CUDA（实测 RTX 4060 Laptop，CUDA float16；无 GPU 时可用 CPU/small 模型）
+- 可选：Ollama + HY-MT1.5-1.8B（本地翻译）
+
+## 快速开始
+
+```powershell
+git clone https://github.com/BearrrLi/edge-live-translator.git
+cd edge-live-translator
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -U pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+Copy-Item config.example.json config.json
+Copy-Item secrets.example.json secrets.json
+# 在 secrets.json 填 deepseek_api_key，或设置环境变量：
+# $env:DEEPSEEK_API_KEY = "sk-..."
+```
+
+首次下载 Whisper 模型若直连 Hugging Face 慢，可先在当前 PowerShell 设置：
+
+```powershell
+$env:HF_ENDPOINT = "https://hf-mirror.com"
+$env:HF_HUB_DISABLE_XET = "1"
+$env:HF_HUB_DOWNLOAD_TIMEOUT = "300"
+```
+
+### 桌面版（推荐）
+
+```powershell
+desktop\start_desktop.bat
+```
+
+1. 首次启动会把 `config.json` 指定的模型下载到 `models/`（默认示例为 `large-v3-turbo`；纯 CPU 建议用 `small`）。
+2. 屏幕底部出现悬浮字幕窗，单击顶部横线打开设置。
+3. 在「音频来源」选择 **Edge 标签页（浏览器扩展）**，按「在 Edge 加载扩展」小节装好扩展，再点一下工具栏的 **Edge Live Translator** 图标开始（点一下开始，再点一下停止）。
+   - 该模式由桌面端接收扩展音频，**不要**再启动 `start_server.bat`（两者都占用 8765 端口）。
+4. 也可以直接选耳机/扬声器 loopback 或某个应用，不需要扩展。
+
+悬浮窗：拖顶部横线移动，拖四角缩放；平时点击穿透。单击顶部横线打开设置，左下角齿轮进详细配置（字幕更新方式、束宽、VAD、目标语言、场景提示词等），右上角线关机。设置会保存到 `desktop/settings.json` 与 `config.json`，**API Key 写入 `secrets.json`**（都已被 `.gitignore` 忽略）。
+
+### 浏览器扩展版
+
+1. 运行 `start_server.bat`（或 `.venv\Scripts\python.exe server\server.py`），看到 `Listening on ws://127.0.0.1:8765`。
+2. Edge 打开 `edge://extensions` → 打开「开发人员模式」→「加载解压缩的扩展」→ 选择本仓库的 `extension/` 目录。
+3. 打开有声音的网页并播放，点工具栏的 **Edge Live Translator** 图标（点一下开始，再点一下停止；换页后再点一次即可切换）。
+4. 字幕会叠加在页面底部。网页全屏会遮住扩展字幕；需要全屏请用桌面版。
+
+## GPU 调度优先级（为什么字幕不再拖卡视频）
+
+当 Edge 开着**硬件加速 + 视频硬解码**、同时 CUDA ASR 在 GPU 上解码时，视频会出现周期性的帧间隔尖峰和 dropped frames（实测 23s 整句 10–12 次 >50ms、实时模式 79 次 / dropped +31）。
+
+`desktop/main.py` 在 `main()` 开头调用 Windows 的 `D3DKMTSetProcessSchedulingPriorityClass`，把 **当前 ASR 进程的 GPU 调度优先级** 从 `NORMAL` 设为 `BELOW_NORMAL`（只影响 GPU 调度，不是 CPU 优先级；不需要管理员）。实测（真实 Edge、RTX 4060、硬件解码保持开启）：
+
+| 场景（23s） | >50ms | dropped |
+| --- | ---: | ---: |
+| 整句 · 默认 GPU NORMAL | 10–12 | +6 ~ +8 |
+| 整句 · GPU BELOW_NORMAL | **0** | **0** |
+| 实时 · 默认 GPU NORMAL | 79 | +31 |
+| 实时 · GPU BELOW_NORMAL | **0** | **0** |
+
+启动日志会出现 `GPU 调度优先级：2 → 1（ASR 低于视频渲染）`。完整测量、对照实验、相关项目和限制见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
+
+## 配置
+
+`config.json`（可参考 `config.example.json`）常用项：
+
+- `whisper_model`: `small` / `medium` / `large-v3` / `large-v3-turbo`
+- `whisper_device`: `auto` / `cuda` / `cpu`；`whisper_compute_type` 留空自动（GPU 用 float16，CPU 用 int8）
+- `whisper_beam_size`: 束搜索宽度（1 最快、5 更准；实时模式会放大成本）
+- `whisper_language`: 单语言缺省值；多语言在桌面设置面板中多选（写入 `languages`）
+- `vad_threshold` / `vad_min_silence_ms` / `vad_max_speech_s`: VAD 灵敏度和分段时长
+- `translator`: `deepseek`（默认）或 `qwen`（本地 Ollama）
+- `target_language`: 如 `简体中文` / `繁體中文` / `English` / `日本語` / `한국어`
+
+`secrets.json` 只存 `deepseek_api_key`；也支持 `DEEPSEEK_API_KEY` 环境变量（优先级更高）。`config.json`、`secrets.json`、`desktop/settings.json`、`models/` 都不入库。
+
+## 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+单元测试不加载真实模型。带真实模型/音频回放的回归需显式设置 `RUN_AUDIO_REPLAY=1` 并提供本地样例（本仓库不含受版权保护的测试音频/视频）。
+
+## 已知限制
+
+- 仅 Windows 桌面；GPU 调度优先级修复也是 Windows 专属（D3DKMT）。Linux/macOS 可在对应 GPU 调度器里找等价机制。
+- GPU 优先级实验为单机环境（RTX 4060 Laptop、Edge 159、驱动 32.0.16.1742、Windows 11 26100、B站 1080P 高码率）；其他 GPU/驱动/分辨率未做完整矩阵。
+- `BELOW_NORMAL` 是进程级设置、随进程退出失效；并把 ASR 放在游戏/视频之后。若游戏占满 GPU，ASR 可能变慢——这是有意的取舍。
+- 实时模式每 0.8s 做一次语言检测 + 前缀解码，GPU 负载明显高于整句；不需要实时草稿可切回整句。
+- 未附带模型和测试媒体；首次需要联网下载模型。
+- 扩展的 tabCapture 受浏览器机制限制：刷新/跳转后需要重新点击图标；页面全屏时扩展字幕不可见。
+
+## 隐私
+
+音频只在本地处理，不上传；只有识别出的文字会发送给 DeepSeek 进行翻译（或发送给本机 Ollama）。API Key 只保存在 `secrets.json` 或环境变量中，`.gitignore` 已排除。
+
+## License
+
+[MIT](LICENSE)。第三方依赖（faster-whisper、CTranslate2、PyAV、websockets 等）遵循各自许可证；本仓库不包含模型权重或第三方媒体。

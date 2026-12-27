@@ -1,0 +1,11 @@
+# HY-MT1.5-1.8B (Q4_K_M) — official chat template + recommended sampling.
+# Docs: https://github.com/Tencent-Hunyuan/HY-MT/blob/main/README_CN.md
+# Put HY-MT1.5-1.8B-Q4_K_M.gguf (from ModelScope/HF) beside this file and run:
+#   ollama create hy-mt1.5-1.8b -f hy-mt1.5-1.8b.Modelfile
+FROM ./HY-MT1.5-1.8B-Q4_K_M.gguf
+TEMPLATE """<｜hy_begin▁of▁sentence｜>{{ if .System }}{{ .System }}<｜hy_place▁holder▁no▁3｜>{{ end }}{{ if .Prompt }}<｜hy_User｜>{{ .Prompt }}{{ end }}<｜hy_Assistant｜>"""
+PARAMETER num_ctx 4096
+PARAMETER top_k 20
+PARAMETER top_p 0.6
+PARAMETER repeat_penalty 1.05
+PARAMETER temperature 0.7

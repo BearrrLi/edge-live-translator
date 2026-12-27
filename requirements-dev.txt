@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 测试框架（pytest 单元测试 + 真实素材回放回归）
+pytest>=8.0

@@ -19,6 +19,10 @@
 - **便携 Python 运行时**：`%LOCALAPPDATA%\EdgeLiveTranslator\runtime`（默认；放这里比放应用目录更抗权限限制，也不会被 git 跟踪）。可用环境变量 `LSA_RUNTIME_DIR` 改位置。
 - `models/` 采用 Hugging Face 缓存布局（`models--…/snapshots/…`）；`WhisperModel(download_root='models')` 直接读取。
 
+**runtime 查找顺序**：环境变量 `LSA_RUNTIME_DIR` → **应用目录的 `runtime\python\python.exe`（若存在，用于全量离线包）** → `%LOCALAPPDATA%\EdgeLiveTranslator\runtime`。
+**离线/已有依赖**：requirements marker 不匹配时，bootstrap 先尝试 import 核心包（faster_whisper/ctranslate2/av/soundcard/websockets/openai/…）；全部成功就只更新 marker、跳过 pip 联网安装。这样把 runtime + models 一起带上的全量包可以完全离线启动（DeepSeek 翻译本身仍需网络）。
+**缺模型字段**：若 `config.json` 存在但缺少 `whisper_model`，bootstrap 会按本机硬件补全（NVIDIA ≥6GB→large，4–6GB→medium，<4GB/未知→small，无 NVIDIA→small CPU）——全量包用这种方式让同一份 config 在 N 卡/无 N 卡机器上各自自动选模型。
+
 ## 硬件自动检测（NVIDIA / 显存 → 模型与依赖）
 
 bootstrap 在下载任何 Python 包/模型前先检测硬件：

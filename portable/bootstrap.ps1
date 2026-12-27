@@ -20,6 +20,7 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 
 $script:Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($env:LSA_RUNTIME_DIR) { $script:Runtime = $env:LSA_RUNTIME_DIR }
+elseif (Test-Path -LiteralPath (Join-Path (Join-Path $script:Root 'runtime') 'python\python.exe')) { $script:Runtime = Join-Path $script:Root 'runtime' }
 else { $script:Runtime = Join-Path (Join-Path $env:LOCALAPPDATA 'EdgeLiveTranslator') 'runtime' }
 $script:Python = Join-Path (Join-Path $script:Runtime 'python') 'python.exe'
 $script:Models = Join-Path $script:Root 'models'
@@ -236,6 +237,16 @@ function Ensure-Config {
         } elseif ($script:GpuMemMB -gt 0) {
             Write-Step ('NVIDIA GPU 显存约 ' + $script:GpuMemMB + ' MB → 默认模型 ' + $obj.whisper_model + '。')
         }
+    } elseif (-not $Model) {
+        try {
+            $obj = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not ([string]$obj.whisper_model).Trim()) {
+                $obj.whisper_model = (Choose-DefaultModel)
+                $txt = $obj | ConvertTo-Json -Depth 12
+                [System.IO.File]::WriteAllText($cfg, $txt, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Step ('config.json 未指定 whisper_model，已按硬件补为 ' + $obj.whisper_model + '。')
+            }
+        } catch {}
     }
     if ($Model) {
         try {
@@ -318,6 +329,13 @@ function Ensure-Dependencies {
     if (Test-Path -LiteralPath $marker) { $installed = (Get-Content -LiteralPath $marker -Raw).Trim().ToUpperInvariant() }
     $reqStamp = $reqName + '|' + $reqHash
     if ($installed -eq $reqStamp) { Write-Step ('Python 依赖已安装（' + $reqName + ' 未变化）。'); return }
+    $importCheck = 'import sys; sys.coinit_flags=0; import tkinter, faster_whisper, ctranslate2, av, soundcard, websockets, openai, numpy, comtypes, pycaw, psutil, opencc, PIL; print("DEPS_OK")'
+    & $script:Python -c $importCheck 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Set-Content -LiteralPath $marker -Value $reqStamp -Encoding ASCII -NoNewline
+        Write-Step ('已检测到所需 Python 依赖已安装（' + $reqName + '），跳过 pip 联网安装。')
+        return
+    }
     $best = Select-BestSource 'PyPI 镜像' $script:PIP_SOURCES
     $ordered = @($best) + @($script:PIP_SOURCES | Where-Object { $_.Name -ne $best.Name })
     $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'

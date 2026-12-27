@@ -38,6 +38,7 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 - 想在 Edge 页面内显示字幕（扩展模式）：运行 **`Start-Server.bat`**，然后按下面「浏览器扩展版」加载扩展。
 - 下载源、代理/VPN、断点重试、故障排查见 [docs/PORTABLE.md](docs/PORTABLE.md)。
 - 需要自己的 Python 环境 / 开发调试：见下面的「开发/手动运行」。
+- **全量离线包**：若包内已带 `runtime/` 和 `models/`，`Start.bat` 会优先用包内 runtime、跳过依赖下载与模型下载，断网也能启动（仅 DeepSeek 翻译需要网络）。把 `runtime/` 放到应用目录即可；runtime 查找顺序：`LSA_RUNTIME_DIR` → `应用目录\runtime` → `%LOCALAPPDATA%\EdgeLiveTranslator\runtime`。
 
 ### 首次运行时的代理/VPN
 

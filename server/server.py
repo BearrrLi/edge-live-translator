@@ -702,6 +702,9 @@ async def handle_session(ws, model: WhisperModel, translator: Translator, config
 
 
 async def main() -> None:
+    proxy = apply_system_proxy()
+    if proxy:
+        print(f"[system-proxy] using {proxy}", flush=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

@@ -436,6 +436,7 @@ from core.prompts import (  # noqa: E402
     uses_native_translation_template,
 )
 from core.preview import PreviewLanguageGate, evaluate_draft  # noqa: E402
+from core.net import apply_system_proxy  # noqa: E402
 from core.text import (  # noqa: E402
     RepeatGuard,
     find_runaway_repetition as _find_runaway_repetition,
@@ -1015,6 +1016,9 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
 
 def main() -> None:
     lower_gpu_scheduling_priority()
+    proxy = apply_system_proxy()
+    if proxy:
+        log(f"检测到系统代理：{proxy}（网络请求将走它）")
     # One-time migration: move a legacy deepseek_api_key out of config.json.
     migrate_legacy_api_key()
     config = backend.Config()

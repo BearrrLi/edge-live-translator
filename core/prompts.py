@@ -115,3 +115,37 @@ def build_native_translation_prompt(target_language: str, source_text: str,
         "Translate the following segment into " + target +
         ", without additional explanation.\n\n" + source_text
     )
+
+# ---------------------------------------------------------------------------
+# Same-language proofreading ("同语校对")
+# ---------------------------------------------------------------------------
+# When the source and target language are the same, the default is to show the
+# ASR text directly (直出).  The optional proofread mode asks the model to fix
+# only obvious recognition errors / punctuation without translating.
+PROOFREAD_SYSTEM_PROMPT = (
+    "You are a careful subtitle proofreader. The transcript is already in {target}. "
+    "Correct only obvious speech-recognition mistakes: wrong or missing characters/words, "
+    "homophone errors, duplicated words, punctuation and clause breaks. "
+    "Keep the original language, meaning, names, numbers and tone; do not translate, "
+    "summarize, explain, add or remove content. "
+    "Return only the corrected text with no notes, quotes or commentary."
+)
+
+
+def build_proofread_system_prompt(target_language: str) -> str:
+    """System prompt for same-language proofreading."""
+    profile = get_target_language(target_language)
+    text = PROOFREAD_SYSTEM_PROMPT.format(target=profile.label)
+    if profile.simplified:
+        text += SIMPLIFIED_CHINESE_NOTE
+    return text
+
+
+def proofread_user_prompt(target_language: str, source_text: str) -> str:
+    """User message for same-language proofreading (also used for retry)."""
+    profile = get_target_language(target_language)
+    return (
+        "请校对下面这段" + profile.label + "语音识别字幕："
+        "只修正明显的错字、漏字、重复、标点和断句，保持原语言、原意和语气；"
+        "不要翻译，不要解释，不要补充内容。直接输出校对后的文本：\n" + source_text
+    )

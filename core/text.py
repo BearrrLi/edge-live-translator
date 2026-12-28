@@ -181,6 +181,24 @@ def trim_runaway_repetition(text: str) -> str:
     return text[: span[0]].rstrip(" \t\r\n，,、。.!！?？…・~～ー-")
 
 
+def is_valid_proofread(output: str, source: str, target_language: str) -> bool:
+    """Validate same-language proofreading output (equality is allowed)."""
+    text = (output or "").strip()
+    src = (source or "").strip()
+    if not text:
+        return False
+    if looks_like_meta_reply(text):
+        return False
+    if len(text) > max(len(src) * 3, 120):
+        return False  # runaway expansion, not a proofread
+    if is_chinese_target(target_language):
+        if _KANA_HANGUL_RE.search(text):
+            return False
+        if _HANZI_RE.search(src) and not _HANZI_RE.search(text):
+            return False
+    return True
+
+
 class RepeatGuard:
     """Drops short subtitle lines that repeat within a short window."""
 

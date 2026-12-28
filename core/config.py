@@ -188,6 +188,12 @@ class Config:
         # "sentence" = wait for the whole VAD segment; "realtime" = 0.8s
         # provisional drafts. Set from desktop/settings.json by desktop/main.py.
         self.subtitle_update_mode = "sentence"
+        # "direct" = same-language ASR text passthrough; "proofread" = model proofreading.
+        self.same_language_mode = str(
+            _cfg("SAME_LANGUAGE_MODE", "same_language_mode", "direct")
+        ).strip().lower()
+        if self.same_language_mode not in ("direct", "proofread"):
+            self.same_language_mode = "direct"
 
 
 def deepseek_extra_body(model_name: str) -> dict | None:

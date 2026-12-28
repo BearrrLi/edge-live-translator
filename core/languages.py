@@ -11,14 +11,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 # Source languages the UI offers for per-utterance detection.
-SOURCE_LANGUAGE_ORDER = ("zh", "en", "ja", "ko")
-SOURCE_LANGUAGE_LABELS = {"zh": "中文", "en": "英语", "ja": "日语", "ko": "韩语"}
-LANGUAGE_CHOICES = (
-    ("auto", "自动"),
-    ("ja", "日语"),
-    ("en", "英语"),
-    ("zh", "中文"),
-    ("ko", "韩语"),
+SOURCE_LANGUAGE_ORDER = (
+    "zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru", "it",
+    "pt", "ar", "th", "vi", "id", "tr", "nl", "pl", "uk", "hi",
+)
+SOURCE_LANGUAGE_LABELS = {
+    "zh": "中文", "en": "英语", "ja": "日语", "ko": "韩语", "yue": "粤语",
+    "fr": "法语", "de": "德语", "es": "西班牙语", "ru": "俄语", "it": "意大利语",
+    "pt": "葡萄牙语", "ar": "阿拉伯语", "th": "泰语", "vi": "越南语", "id": "印尼语",
+    "tr": "土耳其语", "nl": "荷兰语", "pl": "波兰语", "uk": "乌克兰语", "hi": "印地语",
+}
+# One-character button labels for the compact source-language grid.
+SOURCE_LANGUAGE_CHARS = {
+    "zh": "中", "en": "英", "ja": "日", "ko": "韩", "yue": "粤",
+    "fr": "法", "de": "德", "es": "西", "ru": "俄", "it": "意",
+    "pt": "葡", "ar": "阿", "th": "泰", "vi": "越", "id": "尼",
+    "tr": "土", "nl": "荷", "pl": "波", "uk": "乌", "hi": "印",
+}
+LANGUAGE_CHOICES = (("auto", "自"),) + tuple(
+    (code, SOURCE_LANGUAGE_CHARS[code]) for code in SOURCE_LANGUAGE_ORDER
 )
 SUPPORTED_SOURCE_LANGUAGES = frozenset(SOURCE_LANGUAGE_ORDER)
 
@@ -35,6 +46,16 @@ def normalize_source_languages(codes) -> list[str]:
 
 def is_supported_source_language(code) -> bool:
     return str(code) in SUPPORTED_SOURCE_LANGUAGES
+
+
+def is_same_language(source_language, target_language) -> bool:
+    """True when the recognised source language equals the translation target."""
+    if not source_language:
+        return False
+    source = str(source_language).strip().lower()
+    profile = get_target_language(target_language)
+    target_code = {"zh-Hans": "zh", "zh-Hant": "zh"}.get(profile.code, profile.code)
+    return source == target_code
 
 
 def is_chinese_only_source(languages) -> bool:

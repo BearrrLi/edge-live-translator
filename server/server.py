@@ -140,6 +140,7 @@ from core.languages import (  # noqa: E402
     SUPPORTED_SOURCE_LANGUAGES,
     get_target_language,
     is_chinese_only_source,
+    is_same_language,
     is_chinese_target,
     normalize_source_languages,
     should_simplify,
@@ -150,6 +151,8 @@ from core.prompts import (  # noqa: E402
     SYSTEM_PROMPT,
     TRANSLATION_SCENES,
     build_native_translation_prompt,
+    build_proofread_system_prompt,
+    proofread_user_prompt,
     build_system_prompt,
     retry_user_prompt,
     uses_native_translation_template,
@@ -157,6 +160,7 @@ from core.prompts import (  # noqa: E402
 from core.text import (  # noqa: E402
     RepeatGuard,
     find_runaway_repetition,
+    is_valid_proofread,
     is_valid_translation,
     localize_output,
     looks_like_chinese,
@@ -258,12 +262,15 @@ class Translator:
         source_language: str | None = None,
     ) -> str | None:
         target_language = self.config.target_language
-        if is_chinese_target(target_language) and (
-            looks_like_chinese(text) or is_chinese_only_source(source_language)
-        ):
-            # Source is already the target language, or the browser-side source
-            # language is explicitly Chinese-only: pass it through without a
-            # translation request.
+        same_language = is_same_language(source_language, target_language) or (
+            is_chinese_target(target_language)
+            and (looks_like_chinese(text) or is_chinese_only_source(source_language))
+        )
+        mode = getattr(self.config, "same_language_mode", "direct")
+        proofread = same_language and mode == "proofread"
+        if same_language and not proofread:
+            # Source is already the target language: pass it through without a
+            # translation request (existing behaviour, now also en/ja/ko).
             log.info("translate: source already in %s, passthrough", target_language)
             return localize_output(text, target_language)
         client, model, label = self._engine(engine)
@@ -274,33 +281,36 @@ class Translator:
         # mutates this shared deque, which would otherwise be a list snapshot.
         ctx = context if context is not None else self.context
         native_template = uses_native_translation_template(model)
+        verb = "proofread" if proofread else "translate"
+
+        def valid(candidate):
+            if proofread:
+                return is_valid_proofread(candidate, text, target_language)
+            return is_valid_translation(candidate, text, target_language)
+
         try:
             started = time.monotonic()
-            if native_template:
+            if proofread:
+                user_prompt = proofread_user_prompt(target_language, text)
+                if native_template:
+                    messages = [{"role": "user", "content": user_prompt}]
+                else:
+                    messages = [
+                        {"role": "system", "content": build_proofread_system_prompt(target_language)},
+                        {"role": "user", "content": user_prompt},
+                    ]
+                translation = await self._complete(client, model, messages)
+                if not valid(translation):
+                    translation = await self._complete(client, model, messages)
+            elif native_template:
                 translation = await self._complete(
-                    client,
-                    model,
-                    [
-                        {
-                            "role": "user",
-                            "content": build_native_translation_prompt(
-                                target_language, text, ctx
-                            ),
-                        }
-                    ],
+                    client, model,
+                    [{"role": "user", "content": build_native_translation_prompt(target_language, text, ctx)}],
                 )
-                if not is_valid_translation(translation, text, target_language):
+                if not valid(translation):
                     translation = await self._complete(
-                        client,
-                        model,
-                        [
-                            {
-                                "role": "user",
-                                "content": build_native_translation_prompt(
-                                    target_language, text
-                                ),
-                            }
-                        ],
+                        client, model,
+                        [{"role": "user", "content": build_native_translation_prompt(target_language, text)}],
                     )
             else:
                 system = build_system_prompt(
@@ -314,29 +324,25 @@ class Translator:
                 translation = await self._complete(
                     client, model, base_messages + [{"role": "user", "content": text}]
                 )
-                if not is_valid_translation(translation, text, target_language):
-                    # Same explicit single-turn retry wording as the desktop engine.
+                if not valid(translation):
                     retry_messages = [
                         {"role": "system", "content": system},
                         {"role": "user", "content": retry_user_prompt(target_language, text)},
                     ]
                     translation = await self._complete(client, model, retry_messages)
             elapsed = time.monotonic() - started
-            if not is_valid_translation(translation, text, target_language):
+            if not valid(translation):
                 snippet = (translation or "").strip()[:60]
-                log.warning("%s produced no valid translation (got %r); keeping transcript", label, snippet)
+                log.warning("%s produced no valid %s (got %r); keeping transcript", label, verb, snippet)
                 return None
             translation = localize_output(translation, target_language)
-            log.info(
-                "%s translate %.2fs for %d chars", label, elapsed, len(text)
-            )
+            log.info("%s %s %.2fs for %d chars", label, verb, elapsed, len(text))
             if context is None and translation != text.strip():
                 ctx.append((text, translation))
             return translation
         except Exception as exc:  # keep the live stream alive on API errors
-            log.warning("Translation failed: %s", exc)
+            log.warning("%s %s failed: %s", label, verb, exc)
         return None
-
 
 class SubtitleWorker:
     """Serializes transcription + translation for one WebSocket connection."""

@@ -24,6 +24,8 @@ from tkinter import font as tkfont
 from core.languages import (
     TARGET_LANGUAGE_PROFILES,
     LANGUAGE_CHOICES,
+    SOURCE_LANGUAGE_LABELS,
+    SOURCE_LANGUAGE_CHARS,
     SUPPORTED_SOURCE_LANGUAGES,
     get_target_language,
     normalize_source_languages,
@@ -49,6 +51,17 @@ DRAFT_SUFFIX = " …"
 DRAFT_HOLD_S = 3.0
 SUBTITLE_UPDATE_MODES = ("sentence", "realtime")
 SUBTITLE_UPDATE_MODE_LABELS = {"sentence": "整句更新", "realtime": "实时更新"}
+SAME_LANGUAGE_MODES = ("direct", "proofread")
+SAME_LANGUAGE_MODE_LABELS = {"direct": "同语直出", "proofread": "同语校对"}
+# Single-character labels for the target-language row (full names stay in tooltips).
+TARGET_LANGUAGE_CHARS = {"zh-Hans": "简", "zh-Hant": "繁", "en": "英", "ja": "日", "ko": "韩"}
+# Collapse-to-ball + page resize animations (60 fps).
+ANIM_FRAME_MS = 16
+COLLAPSE_ANIM_S = 0.28
+PAGE_ANIM_S = 0.24
+BALL_DIAMETER = 64
+BALL_VOLUME_MIN = 7.0
+BALL_VOLUME_MAX = 24.0
 
 CORNER_RADIUS = 16
 HANDLE_HIT = 34
@@ -352,6 +365,7 @@ class SettingsPanel:
         self.height = int(200 * s)
         self.win = tk.Toplevel(overlay.root)
         _prepare_transparent(self.win)
+        self.win.configure(bg=PANEL_COLOR)
         self.win.withdraw()
         self.canvas = tk.Canvas(
             self.win, bg=KEY_COLOR, highlightthickness=0, bd=0,
@@ -377,6 +391,11 @@ class SettingsPanel:
         self._prompt_loaded_scene = None
         self._tip = None
         self._tip_key = None
+        self._animating_page = False
+        self._page_anim_after = None
+        self._page_anim_from = None
+        self._page_anim_to = None
+        self._page_anim_started = 0.0
         self._draw()
 
     @property
@@ -443,11 +462,29 @@ class SettingsPanel:
 
             labels.append((pad, y + row_h // 2, "识别语言", "w"))
             x = pad + label_w
-            lang_w = int(62 * s)
-            for code, text in LANGUAGE_CHOICES:
-                buttons.append((x, y, x + lang_w, y + row_h, "lang_" + code, text))
-                x += lang_w + int(5 * s)
-            y += row_h + gap
+            # Compact grid: every language is one character, 11 columns per row.
+            lang_cols = min(11, len(LANGUAGE_CHOICES))
+            lang_gap = int(4 * s)
+            lang_row_gap = int(4 * s)
+            avail = max(1, width - pad - x)
+            lang_w = max(int(22 * s), (avail - lang_gap * (lang_cols - 1)) // lang_cols)
+            lang_rows = (len(LANGUAGE_CHOICES) + lang_cols - 1) // lang_cols
+            for idx, (code, text) in enumerate(LANGUAGE_CHOICES):
+                col = idx % lang_cols
+                row = idx // lang_cols
+                bx = x + col * (lang_w + lang_gap)
+                by = y + row * (row_h + lang_row_gap)
+                buttons.append((bx, by, bx + lang_w, by + row_h, "lang_" + code, text))
+            names = "、".join(
+                f"{SOURCE_LANGUAGE_CHARS[c]}={SOURCE_LANGUAGE_LABELS[c]}"
+                for c in SOURCE_LANGUAGE_CHARS
+            )
+            tooltips.append((
+                x, y, width - pad,
+                y + lang_rows * row_h + (lang_rows - 1) * lang_row_gap,
+                "识别语言（可多选；自=自动检测）：" + names,
+            ))
+            y += lang_rows * row_h + (lang_rows - 1) * lang_row_gap + gap
 
             labels.append((pad, y + row_h // 2, "字幕颜色", "w"))
             swatch = row_h
@@ -525,6 +562,28 @@ class SettingsPanel:
         ))
         y += line_h + int(14 * s)
 
+        labels.append((pad, y + line_h // 2, "同语言处理", "w"))
+        y += line_h + int(6 * s)
+        x = pad
+        same_w = (width - pad * 2 - gap) // 2
+        for mode in SAME_LANGUAGE_MODES:
+            buttons.append((
+                x, y, x + same_w, y + row_h, "same_lang_" + mode,
+                SAME_LANGUAGE_MODE_LABELS[mode],
+            ))
+            x += same_w + gap
+        tooltips.append((
+            pad, y, width - pad, y + row_h,
+            "同语直出：源语言=目标语言时直接显示识别原文（不调模型，最快）。"
+            "同语校对：用当前翻译引擎只修正错字/漏字/重复/标点/断句，不翻译；会多一次模型调用，慢一些。",
+        ))
+        y += row_h + gap
+        labels.append((
+            pad, y + line_h // 2,
+            "同语直出：显示原文；同语校对：模型只校对，不翻译（会多一次调用）", "w",
+        ))
+        y += line_h + int(12 * s)
+
         labels.append((pad, y + line_h // 2, "ASR 参数（悬停查看说明）", "w"))
         y += line_h + int(8 * s)
         asr_rows = [
@@ -555,8 +614,15 @@ class SettingsPanel:
         target_items = list(TARGET_LANGUAGE_PROFILES.items())
         target_w = (width - pad * 2 - gap * (len(target_items) - 1)) // max(1, len(target_items))
         for code, profile in target_items:
-            buttons.append((x, y, x + target_w, y + row_h, "target_" + code, profile.label))
+            buttons.append((
+                x, y, x + target_w, y + row_h, "target_" + code,
+                TARGET_LANGUAGE_CHARS.get(code, profile.label),
+            ))
             x += target_w + gap
+        tooltips.append((
+            pad, y, width - pad, y + row_h,
+            "目标语言：简=简体中文、繁=繁體中文、英=English、日=日本語、韩=한국어",
+        ))
         y += row_h + gap
 
         prompt_locked = self._prompt_controls_locked()
@@ -640,6 +706,8 @@ class SettingsPanel:
                 fill = ACCENT_COLOR if ov.frame_style == action[6:] else BUTTON_COLOR
             elif action.startswith("update_"):
                 fill = ACCENT_COLOR if getattr(ov, "subtitle_update_mode", "sentence") == action[7:] else BUTTON_COLOR
+            elif action.startswith("same_lang_"):
+                fill = ACCENT_COLOR if getattr(ov, "same_language_mode", "direct") == action[10:] else BUTTON_COLOR
             elif action.startswith("scene_"):
                 fill = ACCENT_COLOR if ov.scene == action[6:] else BUTTON_COLOR
             elif action.startswith("target_"):
@@ -784,6 +852,11 @@ class SettingsPanel:
     def _set_page(self, page: str) -> None:
         if page == self.page:
             return
+        old_w, old_h = self.width, self.height
+        try:
+            old_x, old_y = self.win.winfo_x(), self.win.winfo_y()
+        except tk.TclError:
+            old_x, old_y = 0, 0
         if self.page == "detail":
             self._commit_prompt()
         self._hide_tip()
@@ -794,7 +867,61 @@ class SettingsPanel:
         elif self._key_var is not None:
             self._key_var.set(self.overlay.api_key)
         self._draw()
-        self.reposition()
+        tx, ty = self._target_position(self.width, self.height)
+        self._start_page_animation(
+            (old_x, old_y, old_w, old_h), (tx, ty, self.width, self.height)
+        )
+
+    # -------------------------------------------- 60fps page-size transition
+
+    def _cancel_page_animation(self) -> None:
+        self._animating_page = False
+        if self._page_anim_after is not None:
+            try:
+                self.win.after_cancel(self._page_anim_after)
+            except tk.TclError:
+                pass
+            self._page_anim_after = None
+
+    def _start_page_animation(self, frm, to) -> None:
+        self._cancel_page_animation()
+        self._page_anim_from = tuple(float(v) for v in frm)
+        self._page_anim_to = tuple(float(v) for v in to)
+        self._page_anim_started = time.monotonic()
+        self._animating_page = True
+        try:
+            self.win.geometry("%dx%d+%d+%d" % (int(frm[2]), int(frm[3]), int(frm[0]), int(frm[1])))
+        except tk.TclError:
+            self._animating_page = False
+            return
+        self._page_anim_after = self.win.after(ANIM_FRAME_MS, self._page_anim_tick)
+
+    def _page_anim_tick(self) -> None:
+        self._page_anim_after = None
+        if not self._animating_page or not self._visible:
+            self._animating_page = False
+            return
+        p = min(1.0, (time.monotonic() - self._page_anim_started) / PAGE_ANIM_S)
+        e = 1.0 - (1.0 - p) ** 3
+        fx, fy, fw, fh = self._page_anim_from
+        tx, ty, tw, th = self._page_anim_to
+        x = int(round(fx + (tx - fx) * e))
+        y = int(round(fy + (ty - fy) * e))
+        w = max(1, int(round(fw + (tw - fw) * e)))
+        h = max(1, int(round(fh + (th - fh) * e)))
+        try:
+            self.win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            # Keep the canvas exactly under the tweened window; otherwise the
+            # newly exposed Toplevel background flashes light during growth.
+            self.canvas.configure(width=w, height=h)
+        except tk.TclError:
+            self._animating_page = False
+            return
+        if p >= 1.0:
+            self._animating_page = False
+            self.reposition()
+        else:
+            self._page_anim_after = self.win.after(ANIM_FRAME_MS, self._page_anim_tick)
 
     def _commit_prompt(self) -> bool:
         if self.page != "detail" or self._prompt_text is None:
@@ -956,20 +1083,27 @@ class SettingsPanel:
             self, options, ov.audio_device, ov.set_audio_device
         )
 
-    def reposition(self) -> None:
+    def _target_position(self, width: int, height: int):
         ov = self.overlay
         screen_w = self.win.winfo_screenwidth()
         screen_h = self.win.winfo_screenheight()
-        x = ov.x + (ov.width - self.width) // 2
-        x = max(0, min(x, max(0, screen_w - self.width)))
-        y = ov.y - self.height - int(10 * ov.scale)
+        x = ov.x + (ov.width - width) // 2
+        x = max(0, min(x, max(0, screen_w - width)))
+        y = ov.y - height - int(10 * ov.scale)
         if y < 4:
             y = ov.y + ov.height + int(10 * ov.scale)
-        y = max(4, min(y, max(4, screen_h - self.height - 4)))
+        y = max(4, min(y, max(4, screen_h - height - 4)))
+        return x, y
+
+    def reposition(self) -> None:
+        if self._animating_page:
+            return
+        x, y = self._target_position(self.width, self.height)
         self.win.geometry(f"{self.width}x{self.height}+{x}+{y}")
 
     def show(self) -> None:
         # Every open starts on the simple page; the gear enters the details.
+        self._cancel_page_animation()
         self.page = "simple"
         self._notice = ""
         self._prompt_loaded_scene = None
@@ -981,6 +1115,7 @@ class SettingsPanel:
         self._visible = True
 
     def hide(self) -> None:
+        self._cancel_page_animation()
         if self.page == "detail":
             self._commit_prompt()
         self._hide_tip()
@@ -1017,6 +1152,7 @@ class SubtitleOverlay:
         target_language: str = "简体中文",
         local_model: str = "qwen2.5:3b",
         subtitle_update_mode: str = "sentence",
+        same_language_mode: str = "direct",
     ) -> None:
         self.engine = engine
         self.font_size = font_size
@@ -1028,6 +1164,9 @@ class SubtitleOverlay:
         self.local_model = str(local_model or "")
         self.subtitle_update_mode = (
             subtitle_update_mode if subtitle_update_mode in SUBTITLE_UPDATE_MODES else "sentence"
+        )
+        self.same_language_mode = (
+            same_language_mode if same_language_mode in SAME_LANGUAGE_MODES else "direct"
         )
         self.languages = normalize_source_languages(languages or [])
         self.vad_threshold = float(vad_threshold)
@@ -1066,6 +1205,7 @@ class SubtitleOverlay:
         self._start = None
         self._click_through = None
         self._layer_through = False
+        self._bg_input_enabled = None
         self._corner_images: dict = {}
         self._text_item = None
         # Each entry is {"seq": int | None, "text": str, "pending": bool}. A seq
@@ -1080,6 +1220,18 @@ class SubtitleOverlay:
         self._finalized_seqs: set[int] = set()
         self._last_draw_sig = None
         self.status = "正在启动…"
+        # Collapse-to-ball state (60 fps geometry animation) and input level.
+        self._collapsed = False
+        self._anim_collapse = 0.0
+        self._animating = False
+        self._anim_target_collapsed = False
+        self._anim_from = None
+        self._anim_to = None
+        self._anim_started = 0.0
+        self._expanded_geom = None
+        self._level_target = 0.0
+        self._level_value = 0.0
+        self._level_updated_at = 0.0
 
         self.root = tk.Tk()
         self.root.title("Live Translator")
@@ -1119,6 +1271,11 @@ class SubtitleOverlay:
         self.canvas.bind("<Button-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        # While collapsed the background layer's filled circle is the largest
+        # painted part of the ball.  Let it forward clicks to the same handlers
+        # so clicking anywhere inside the ball (not only its ring/dot) expands.
+        self.bg_canvas.bind("<Button-1>", self._on_press)
+        self.bg_canvas.bind("<ButtonRelease-1>", self._on_release)
 
         self._apply_opacity()
         self._apply_geometry()
@@ -1128,6 +1285,7 @@ class SubtitleOverlay:
         _set_click_through(self.text_win, True)
         self._layer_through = True
         self.root.after(150, self._tick)
+        self.root.after(ANIM_FRAME_MS, self._anim_tick)
 
     # ------------------------------------------------------------------ state
 
@@ -1136,13 +1294,14 @@ class SubtitleOverlay:
         self.line_height = int(self.font_size * self.scale * LINE_SPACING)
 
     def _apply_opacity(self) -> None:
+        c = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
         for win, value in (
             (self.bg_win, self.bg_opacity),
             (self.root, self.line_opacity),
-            (self.text_win, self.text_opacity),
+            (self.text_win, self.text_opacity * (1.0 - c)),
         ):
             try:
-                win.attributes("-alpha", max(0.05, min(1.0, value)))
+                win.attributes("-alpha", max(0.0, min(1.0, value)))
             except tk.TclError:
                 pass
 
@@ -1216,11 +1375,20 @@ class SubtitleOverlay:
             return max(0, min(self.width, self.height) // 2)
         return 0
 
+    def _effective_radius(self) -> int:
+        """Frame radius; during collapse it morphs into a circle (h/2)."""
+        w, h = self.width, self.height
+        c = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
+        r = self._frame_radius()
+        if c > 0.0:
+            r = int(round(r + (min(w, h) // 2 - r) * c))
+        return max(0, min(int(r), min(w, h) // 2))
+
     def _draw_background(self) -> None:
         c = self.bg_canvas
         c.delete("all")
         inset = max(1, int(self.scale))
-        radius = self._frame_radius()
+        radius = self._effective_radius()
         if radius > 0:
             _draw_round_rect(
                 c, inset, inset, self.width - inset, self.height - inset,
@@ -1268,6 +1436,28 @@ class SubtitleOverlay:
         c.delete("chrome")
         w, h = self.width, self.height
         inset = max(1, int(self.scale))
+        anim = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
+        if anim > 0.001:
+            # Collapse transition / collapsed ball: a white ring with the same
+            # thickness as the normal white frame handles, on the normal
+            # transparent background.  A centre ball follows the input level.
+            _draw_round_rect(
+                c, inset, inset, w - inset, h - inset,
+                self._effective_radius(), None, "#ffffff",
+                max(3, int(HANDLE_THICKNESS * self.scale)), "chrome",
+            )
+            if anim > 0.30:
+                vs = max(0.0, min(1.0, self._level_value))
+                rmin = BALL_VOLUME_MIN * self.scale
+                rmax = BALL_VOLUME_MAX * self.scale
+                vr = (rmin + (rmax - rmin) * (vs ** 0.65)) * min(1.0, (anim - 0.30) / 0.70)
+                if vr > 1.0:
+                    cx, cy = w / 2.0, h / 2.0
+                    c.create_oval(
+                        cx - vr, cy - vr, cx + vr, cy + vr,
+                        fill="#ffffff", outline="", tags="chrome",
+                    )
+            return
         if self.frame_style == "sharp":
             # Square frame: short right-angle corner marks instead of arcs.
             arm = int(20 * self.scale)
@@ -1320,6 +1510,8 @@ class SubtitleOverlay:
         return max(1, int(usable // self.line_height))
 
     def _draw_text(self) -> None:
+        if getattr(self, "_anim_collapse", 0.0) > 0.001 or self._collapsed:
+            return
         c = self.text_canvas
         # poll_ui drains many events per tick; skip rebuilding the canvas when
         # the visible state did not change (e.g. a duplicate streaming chunk).
@@ -1461,6 +1653,8 @@ class SubtitleOverlay:
             self.set_target_language(action[7:])
         elif action.startswith("update_"):
             self.set_subtitle_update_mode(action[7:])
+        elif action.startswith("same_lang_"):
+            self.set_same_language_mode(action[10:])
 
     def _after_setting_change(self, key: str, value) -> None:
         if self._panel is not None and self._panel.visible:
@@ -1572,6 +1766,14 @@ class SubtitleOverlay:
             self._draw_text()
         self._after_setting_change("subtitle_update_mode", mode)
 
+    def set_same_language_mode(self, mode: str) -> None:
+        """Choose direct passthrough or model proofreading for same-language text."""
+        mode = str(mode)
+        if mode not in SAME_LANGUAGE_MODES or mode == self.same_language_mode:
+            return
+        self.same_language_mode = mode
+        self._after_setting_change("same_language_mode", mode)
+
     def set_beam_size(self, value) -> None:
         value = max(BEAM_MIN, min(BEAM_MAX, int(round(float(value)))))
         if value == self.beam_size:
@@ -1656,6 +1858,102 @@ class SubtitleOverlay:
         self.audio_device = name
         self._after_setting_change("audio_device", name)
 
+    def set_level(self, rms: float) -> None:
+        """Feed the latest input RMS to the collapsed-ball volume indicator."""
+        try:
+            value = float(rms)
+        except (TypeError, ValueError):
+            return
+        # Observed speech RMS ~0.04-0.06, peaks ~0.2; map to 0..1 so normal
+        # dialogue already gives a clearly grown centre ball.
+        self._level_target = max(0.0, min(1.0, (value - 0.002) / 0.065))
+        self._level_updated_at = time.monotonic()
+
+    def _begin_geom_anim(self, target, target_collapsed: bool) -> None:
+        self._anim_from = (float(self.x), float(self.y), float(self.width), float(self.height))
+        self._anim_to = tuple(float(v) for v in target)
+        self._anim_started = time.monotonic()
+        self._anim_target_collapsed = bool(target_collapsed)
+        self._animating = True
+        self._mode = None
+        self._start = None
+
+    def _start_collapse(self) -> None:
+        if self._animating or self._collapsed:
+            return
+        if self._panel is not None and self._panel.visible:
+            self._panel.hide()
+        self._expanded_geom = (self.x, self.y, self.width, self.height)
+        d = max(36, int(BALL_DIAMETER * self.scale))
+        cx = self.x + self.width // 2
+        cy = self.y + self.height // 2
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        bx = max(0, min(cx - d // 2, max(0, sw - d)))
+        by = max(0, min(cy - d // 2, max(0, sh - d)))
+        self._collapsed = True
+        self._begin_geom_anim((bx, by, d, d), True)
+        self._apply_opacity()
+
+    def _start_expand(self) -> None:
+        if self._animating or not self._collapsed:
+            return
+        target = self._expanded_geom or (self.x, self.y, self.width, self.height)
+        self._collapsed = False
+        self._set_bg_input(False)
+        self._begin_geom_anim(target, False)
+        self._apply_opacity()
+
+    def _anim_tick(self) -> None:
+        try:
+            # If audio stops arriving (paused capture / disconnected extension),
+            # let the centre ball fall back to its quiet minimum.
+            if self._level_target > 0.0 and time.monotonic() - self._level_updated_at > 0.45:
+                self._level_target = 0.0
+            if self._animating:
+                now = time.monotonic()
+                p = min(1.0, (now - self._anim_started) / COLLAPSE_ANIM_S)
+                e = 1.0 - (1.0 - p) ** 3
+                fx, fy, fw, fh = self._anim_from
+                tx, ty, tw, th = self._anim_to
+                self.x = int(round(fx + (tx - fx) * e))
+                self.y = int(round(fy + (ty - fy) * e))
+                self.width = int(round(fw + (tw - fw) * e))
+                self.height = int(round(fh + (th - fh) * e))
+                self._anim_collapse = e if self._anim_target_collapsed else 1.0 - e
+                self._apply_geometry()
+                self._apply_opacity()
+                self._draw_all()
+                if p >= 1.0:
+                    self._animating = False
+                    self._anim_collapse = 1.0 if self._anim_target_collapsed else 0.0
+                    self.x, self.y, self.width, self.height = [int(v) for v in self._anim_to]
+                    self._apply_geometry()
+                    self._apply_opacity()
+                    self._last_draw_sig = None
+                    self._draw_all()
+                    self._raise_layers()
+                    self._sync_click_through()
+            elif self._collapsed:
+                target = self._level_target
+                cur = self._level_value
+                k = 0.45 if target > cur else 0.12
+                new = cur + (target - cur) * k
+                if abs(new - cur) > 0.0008:
+                    self._level_value = new
+                    self._draw_chrome()
+                else:
+                    self._level_value = target
+            else:
+                self._level_value += (self._level_target - self._level_value) * 0.2
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                self.root.after(ANIM_FRAME_MS, self._anim_tick)
+            except tk.TclError:
+                pass
+
     # ------------------------------------------------------------------ events
 
     def _hit_corner(self, x: int, y: int):
@@ -1675,6 +1973,12 @@ class SubtitleOverlay:
         return y <= self.top_bar
 
     def _on_press(self, event) -> None:
+        if self._animating:
+            return
+        if self._collapsed:
+            self._mode = ("ball", None)
+            self._start = (event.x_root, event.y_root, self.x, self.y, self.width, self.height)
+            return
         corner = self._hit_corner(event.x, event.y)
         if corner:
             self._mode = ("resize", corner)
@@ -1736,14 +2040,21 @@ class SubtitleOverlay:
             self._raise_layers()
             self._save_geometry()
             return
-        if kind == "move" and self._in_top_bar(event.y):
+        if kind == "ball":
+            self._start_expand()
+        elif kind == "move" and self._in_top_bar(event.y):
             self.toggle_settings()
+        elif kind == "resize" and detail == "nw":
+            # single click on the top-left white line collapses to the ball
+            self._start_collapse()
         elif kind == "resize" and detail == "ne":
             # single click on the top-right corner line quits the whole app
             self.root.destroy()
 
     def _save_geometry(self) -> None:
         """Remember the window shape after a drag or resize."""
+        if self._collapsed or self._animating:
+            return
         if self.on_settings_change is None:
             return
         try:
@@ -1770,7 +2081,18 @@ class SubtitleOverlay:
             self._draw_text()
         self.root.after(200, self._tick)
 
+    def _set_bg_input(self, enabled: bool) -> None:
+        """Toggle the bg layer's clickability (only wanted while collapsed)."""
+        if self._bg_input_enabled == enabled:
+            return
+        self._bg_input_enabled = enabled
+        _set_click_through(self.bg_win, not enabled)
+
     def _sync_click_through(self) -> None:
+        # The ball's dark interior is painted by the background layer; make that
+        # layer clickable only in the settled collapsed state, when the whole
+        # small circle acts as an expand button.
+        self._set_bg_input(bool(self._collapsed and not self._animating))
         if not self._layer_through:
             _set_click_through(self.bg_win, True)
             _set_click_through(self.text_win, True)
@@ -1781,11 +2103,14 @@ class SubtitleOverlay:
         except tk.TclError:
             return
         hot = self._mode is not None
-        if not hot:
+        if not hot and not self._animating:
             inside = self.x <= px < self.x + self.width and self.y <= py < self.y + self.height
             if inside:
-                lx, ly = px - self.x, py - self.y
-                hot = self._in_top_bar(ly) or self._hit_corner(lx, ly) is not None
+                if self._collapsed:
+                    hot = True  # the whole small ball is clickable to expand
+                else:
+                    lx, ly = px - self.x, py - self.y
+                    hot = self._in_top_bar(ly) or self._hit_corner(lx, ly) is not None
         self._apply_click_through(not hot)
 
     def _apply_click_through(self, through: bool) -> None:

@@ -88,7 +88,12 @@ METRICS = obs.Telemetry("desktop")
 
 import ollama_ctl  # noqa: E402
 from capture import LoopbackCapture, list_capture_devices  # noqa: E402
-from overlay import FRAME_STYLES, SUBTITLE_UPDATE_MODES, SubtitleOverlay  # noqa: E402
+from overlay import (  # noqa: E402
+    FRAME_STYLES,
+    SAME_LANGUAGE_MODES,
+    SUBTITLE_UPDATE_MODES,
+    SubtitleOverlay,
+)
 from process_capture import ProcessCapture, list_audio_apps, resolve_app_pid  # noqa: E402
 from ws_capture import WsCapture  # noqa: E402
 
@@ -287,85 +292,93 @@ class SyncTranslator:
                 pass
         return "".join(parts).strip()
 
-    def translate(self, text: str, on_partial=None, context=None, engine=None) -> str | None:
+    def translate(self, text: str, on_partial=None, context=None, engine=None, source_language=None) -> str | None:
         """Translate one utterance; retry once and use an ordered context if given.
 
         context is a snapshot of completed (source, translation) pairs built by
         the caller in utterance order. Without it the legacy shared deque is
         used. The caller owns committing new pairs when a snapshot is passed.
+
+        When the recognised source language equals the target language, the
+        `same_language_mode` setting decides between direct passthrough
+        (default) and same-language model proofreading.
         """
-        if is_chinese_target(self.config.target_language) and (
-            backend.looks_like_chinese(text)
-            or is_chinese_only_source(getattr(self.config, "languages", None))
-        ):
-            # Already Chinese (or the user explicitly selected Chinese-only as
-            # the source language): show it as-is without calling an LLM/API.
-            return localize_output(text, self.config.target_language)
+        target_language = self.config.target_language
+        same_language = is_same_language(source_language, target_language) or (
+            is_chinese_target(target_language)
+            and (
+                backend.looks_like_chinese(text)
+                or is_chinese_only_source(getattr(self.config, "languages", None))
+            )
+        )
+        mode = getattr(self.config, "same_language_mode", "direct")
+        proofread = same_language and mode == "proofread"
+        if same_language and not proofread:
+            # Already in the target language: show as-is without calling an LLM/API.
+            return localize_output(text, target_language)
         chosen = self._chosen(engine)
         if not chosen:
             return None
         client, model, label = chosen
         ctx = self.context if context is None else context
+        verb = "校对" if proofread else "翻译"
         # Translation-specialised local models (HY-MT / TranslateGemma) have
         # their own prompt recipe: one plain user message, no system prompt,
         # no scene guidance. General LLMs keep the shared system prompt path.
         native_template = uses_native_translation_template(model)
         system = "" if native_template else backend.build_system_prompt(
-            self.config.target_language,
+            target_language,
             getattr(self.config, "scene_prompt", ""),
         )
+
+        def build_messages(include_context: bool, retry: bool = False):
+            if proofread:
+                user_prompt = proofread_user_prompt(target_language, text)
+                if native_template:
+                    return [{"role": "user", "content": user_prompt}]
+                return [
+                    {"role": "system", "content": build_proofread_system_prompt(target_language)},
+                    {"role": "user", "content": user_prompt},
+                ]
+            if native_template:
+                return [
+                    {
+                        "role": "user",
+                        "content": build_native_translation_prompt(
+                            target_language, text, ctx if include_context else None
+                        ),
+                    }
+                ]
+            messages = [{"role": "system", "content": system}]
+            if include_context:
+                for source, target in ctx:
+                    messages.append({"role": "user", "content": source})
+                    messages.append({"role": "assistant", "content": target})
+            user_content = retry_user_prompt(target_language, text) if retry else text
+            messages.append({"role": "user", "content": user_content})
+            return messages
+
+        def is_valid(candidate):
+            if proofread:
+                return _is_valid_proofread(candidate, text, target_language)
+            return _is_valid_translation(candidate, text, target_language)
+
         for attempt in range(2):
             used_retry = attempt > 0
             try:
                 started = time.monotonic()
-                if native_template:
-                    messages = [
-                        {
-                            "role": "user",
-                            "content": build_native_translation_prompt(
-                                self.config.target_language, text, ctx
-                            ),
-                        }
-                    ]
-                else:
-                    messages = [{"role": "system", "content": system}]
-                    for source, target in ctx:
-                        messages.append({"role": "user", "content": source})
-                        messages.append({"role": "assistant", "content": target})
-                    messages.append({"role": "user", "content": text})
-                translation = self._complete(client, model, messages, on_partial)
-                if not _is_valid_translation(
-                    translation, text, self.config.target_language
-                ):
+                translation = self._complete(client, model, build_messages(True), on_partial)
+                if not is_valid(translation):
                     # Retry with a plain, explicit single-turn instruction; small
                     # local models sometimes just echo the source instead.
                     used_retry = True
-                    if native_template:
-                        retry_messages = [
-                            {
-                                "role": "user",
-                                "content": build_native_translation_prompt(
-                                    self.config.target_language, text
-                                ),
-                            }
-                        ]
-                    else:
-                        retry_messages = [
-                            {"role": "system", "content": system},
-                            {
-                                "role": "user",
-                                "content": retry_user_prompt(
-                                    self.config.target_language, text
-                                ),
-                            },
-                        ]
-                    translation = self._complete(client, model, retry_messages, None)
+                    translation = self._complete(client, model, build_messages(False, retry=True), None)
                 elapsed = time.monotonic() - started
-                if not _is_valid_translation(translation, text, self.config.target_language):
+                if not is_valid(translation):
                     snippet = (translation or "").strip()[:60]
-                    log(f"{label} 未产出有效译文（得到：{snippet or '空'}），本条跳过")
+                    log(f"{label} 未产出有效{verb}（得到：{snippet or '空'}），本条跳过")
                     return None
-                log(f"{label} 翻译 {elapsed:.2f}s: {translation}")
+                log(f"{label} {verb} {elapsed:.2f}s: {translation}")
                 if context is None:
                     self.context.append((text, translation))
                 if used_retry:
@@ -373,16 +386,16 @@ class SyncTranslator:
                 return translation
             except Exception as exc:
                 if attempt == 0:
-                    log(f"{label} 翻译调用异常，{TRANSLATION_RETRY_DELAY_S:.1f}s 后重试: {exc}")
+                    log(f"{label} {verb}调用异常，{TRANSLATION_RETRY_DELAY_S:.1f}s 后重试: {exc}")
                     time.sleep(TRANSLATION_RETRY_DELAY_S)
                     continue
-                log(f"翻译失败: {exc}")
+                log(f"{verb}失败: {exc}")
         return None
 
-    def translate_with_fallback(self, text: str, on_partial=None, context=None) -> str | None:
+    def translate_with_fallback(self, text: str, on_partial=None, context=None, source_language=None) -> str | None:
         """Primary engine first; if DeepSeek fails and Ollama is already up, use Qwen."""
         primary = (self.config.translator or "deepseek").strip().lower()
-        result = self.translate(text, on_partial, context, engine=primary)
+        result = self.translate(text, on_partial, context, engine=primary, source_language=source_language)
         if result is not None:
             return result
         if primary != "deepseek":
@@ -390,7 +403,7 @@ class SyncTranslator:
         if not ollama_ctl.is_running():
             return None
         log("DeepSeek 未产出译文，降级到本地翻译模型再试…")
-        result = self.translate(text, None, context, engine="qwen")
+        result = self.translate(text, None, context, engine="qwen", source_language=source_language)
         if result is not None:
             METRICS.count("fallback_qwen_ok")
             log("已降级为本地翻译模型")
@@ -431,11 +444,14 @@ from core.languages import (  # noqa: E402
     get_target_language,
     is_chinese_only_source,
     is_chinese_target,
+    is_same_language,
     normalize_source_languages,
     should_simplify,
 )
 from core.prompts import (  # noqa: E402
     build_native_translation_prompt,
+    build_proofread_system_prompt,
+    proofread_user_prompt,
     retry_user_prompt,
     uses_native_translation_template,
 )
@@ -444,6 +460,7 @@ from core.net import apply_system_proxy  # noqa: E402
 from core.text import (  # noqa: E402
     RepeatGuard,
     find_runaway_repetition as _find_runaway_repetition,
+    is_valid_proofread as _is_valid_proofread,
     is_valid_translation as _is_valid_translation,
     localize_output,
     looks_like_hallucination as _looks_like_hallucination,
@@ -544,6 +561,7 @@ def transcribe_segments(model, audio: np.ndarray, config, tracker=None) -> list[
                 "raw": segment.text or "",
                 "start": float(getattr(segment, "start", 0.0) or 0.0),
                 "end": float(getattr(segment, "end", 0.0) or 0.0),
+                "language": language,
             }
         )
     return parts
@@ -684,7 +702,11 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
             # Report the input level every few seconds: this tells apart "no
             # audio is being captured" from "audio arrives but VAD filters it".
             if block.size:
-                level_sum += float(np.sqrt(np.mean(block ** 2)))
+                block_rms = float(np.sqrt(np.mean(block ** 2)))
+                # Even while the overlay is collapsed to a ball the VAD worker
+                # keeps running; feed it the live input level for the volume dot.
+                ui_push("level", block_rms)
+                level_sum += block_rms
                 level_peak = max(level_peak, float(np.max(np.abs(block))))
                 level_blocks += 1
             now = time.monotonic()
@@ -933,6 +955,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                 job["text"],
                 on_partial_for(job, last_partial),
                 ordered_context.snapshot(job["seq"]),
+                source_language=job.get("source_language"),
             )
             job["future"] = fut
             fut.add_done_callback(on_done_for(job))
@@ -973,10 +996,11 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                 continue
             if trimmed_joined != joined_text:
                 # Rare decoder loop: fall back to the old single trimmed line.
-                parts = [{"text": trimmed_joined, "start": 0.0, "end": len(audio) / SAMPLE_RATE}]
+                fallback_lang = raw_segments[0].get("language") if raw_segments else None
+                parts = [{"text": trimmed_joined, "start": 0.0, "end": len(audio) / SAMPLE_RATE, "language": fallback_lang}]
             else:
                 parts = [
-                    {"text": s["text"].strip(), "start": s["start"], "end": s["end"]}
+                    {"text": s["text"].strip(), "start": s["start"], "end": s["end"], "language": s.get("language")}
                     for s in raw_segments
                     if s["text"].strip()
                 ]
@@ -1008,6 +1032,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                         "seq": part["seq"],
                         "chunk_seq": seq,
                         "text": part["text"],
+                        "source_language": part.get("language"),
                         "audio_end_at": audio_end_at,
                         "asr_done": asr_done,
                         "asr_s": asr_done - asr_started,
@@ -1139,6 +1164,10 @@ def main() -> None:
     if subtitle_update_mode not in SUBTITLE_UPDATE_MODES:
         subtitle_update_mode = "sentence"
     config.subtitle_update_mode = subtitle_update_mode
+    same_language_mode = str(settings.get("same_language_mode") or "direct").strip().lower()
+    if same_language_mode not in SAME_LANGUAGE_MODES:
+        same_language_mode = "direct"
+    config.same_language_mode = same_language_mode
     audio_devices = build_audio_sources()
     audio_device = str(settings.get("audio_device") or "")
     config.audio_device = audio_device
@@ -1242,6 +1271,11 @@ def main() -> None:
             mode = str(value) if str(value) in SUBTITLE_UPDATE_MODES else "sentence"
             config.subtitle_update_mode = mode
             log(f"字幕更新方式切换为 {'实时更新（0.8s 前缀草稿）' if mode == 'realtime' else '整句更新'}")
+        elif key == "same_language_mode":
+            mode = str(value) if str(value) in SAME_LANGUAGE_MODES else "direct"
+            config.same_language_mode = mode
+            update_config_file("same_language_mode", mode)
+            log(f"同语言处理切换为 {'同语模型校对' if mode == 'proofread' else '同语直出'}")
         elif key == "scene":
             config.scene = str(value)
             config.scene_prompt = str(overlay.scene_prompts.get(value, ""))
@@ -1312,6 +1346,7 @@ def main() -> None:
         target_language=config.target_language,
         local_model=config.qwen_model,
         subtitle_update_mode=subtitle_update_mode,
+        same_language_mode=same_language_mode,
     )
 
     def poll_ui() -> None:
@@ -1335,6 +1370,8 @@ def main() -> None:
                     overlay.drop_line(payload)
                 elif kind == "status":
                     overlay.set_status(payload)
+                elif kind == "level":
+                    overlay.set_level(payload)
         except queue.Empty:
             pass
         overlay.root.after(120, poll_ui)

@@ -61,6 +61,10 @@ PARTIAL_INTERVAL_S = 0.08
 # "Realtime" subtitle mode: re-decode the in-progress speech every 0.8s and
 # show a blue draft. Default is "sentence" (wait for the whole VAD segment).
 PREVIEW_INTERVAL_S = 0.8
+# Sequence numbers are allocated in blocks of this size per VAD utterance so
+# one utterance can split into several child subtitle lines (seq + 0..N-1)
+# without colliding with the next utterance's seq.
+SEQ_STRIDE = 100
 
 PROJECT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -481,8 +485,17 @@ def _detect_allowed_language(model, audio: np.ndarray, allowed):
     return detect_allowed_language(model, audio, allowed, log_fn=log)
 
 
-def transcribe(model, audio: np.ndarray, config, tracker=None) -> str:
-    # No level normalisation here on purpose; see the note in server.py.
+def transcribe_segments(model, audio: np.ndarray, config, tracker=None) -> list[dict]:
+    """Decode one VAD utterance and keep whisper's natural sub-segment pieces.
+
+    faster-whisper already splits a chunk into short sentence/clause segments
+    (using its own timestamp tokens).  A movie commentary that cuts out most
+    pauses often reaches us as one 8 s VAD chunk; joining all its segments
+    into one string made that a single 8 s subtitle.  We keep each piece and
+    its relative timing instead so the ASR worker can emit several short
+    subtitle lines.  `raw` keeps the original segment.text (leading spaces
+    for English) so transcribe() can rebuild the same plain transcript.
+    """
     allowed = list(getattr(config, "languages", None) or [])
     language = config.language
     if allowed:
@@ -491,7 +504,7 @@ def transcribe(model, audio: np.ndarray, config, tracker=None) -> str:
         else:
             language = _detect_allowed_language(model, audio, allowed)
         if language is None:
-            return ""
+            return []
     segments, _ = model.transcribe(
         audio,
         language=language,
@@ -516,7 +529,7 @@ def transcribe(model, audio: np.ndarray, config, tracker=None) -> str:
         initial_prompt=config.initial_prompt,
         log_progress=False,
     )
-    pieces = []
+    parts = []
     for segment in segments:
         piece = (segment.text or "").strip()
         if not piece:
@@ -525,9 +538,21 @@ def transcribe(model, audio: np.ndarray, config, tracker=None) -> str:
         if no_speech > 0.6:
             log(f"忽略低置信语音段（no_speech={no_speech:.2f}）：{piece}")
             continue
-        pieces.append(segment.text)
-    return "".join(pieces).strip()
+        parts.append(
+            {
+                "text": piece,
+                "raw": segment.text or "",
+                "start": float(getattr(segment, "start", 0.0) or 0.0),
+                "end": float(getattr(segment, "end", 0.0) or 0.0),
+            }
+        )
+    return parts
 
+
+def transcribe(model, audio: np.ndarray, config, tracker=None) -> str:
+    """Plain-text transcript (kept for tools); original spacing preserved."""
+    parts = transcribe_segments(model, audio, config, tracker)
+    return "".join(part["raw"] for part in parts).strip()
 
 
 def _decode_preview_prefix(model, audio, language, config) -> tuple[str, float | None, float | None]:
@@ -707,7 +732,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                 if pending_seq is not None:
                     seq = pending_seq
                 else:
-                    seq = next(seq_counter)
+                    seq = next(seq_counter) * SEQ_STRIDE
                 pending_seq = None
                 piece = np.array(buffer[start:end], dtype=np.float32)
                 if piece.size >= SAMPLE_RATE * LONG_SEGMENT_S:
@@ -734,7 +759,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                 # the detected start boundary as more audio arrives. Only a new
                 # utterance (pending is cleared by its final) gets a new seq.
                 if pending_seq is None:
-                    pending_seq = next(seq_counter)
+                    pending_seq = next(seq_counter) * SEQ_STRIDE
                     pending_next_preview_s = PREVIEW_INTERVAL_S
                 duration_s = (end - start) / float(SAMPLE_RATE)
                 if (
@@ -779,92 +804,53 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
             METRICS.event("subtitle_dropped", seq=job["seq"], reason="backlog")
             ui_push("drop", job["seq"])
             log(
-                f"翻译积压（上限 {MAX_PENDING_TRANSLATIONS} 句），"
+                f"翻译积压（上限 {MAX_PENDING_TRANSLATIONS} 个语音块），"
                 f"丢弃较早的 seq={job['seq']}"
             )
 
-        while True:
-            audio, audio_end_at, vad_at, seq = segments.get()
-            asr_started = time.monotonic()
-            METRICS.count("asr_total")
-            METRICS.add_latency("speech_end_to_vad", vad_at - audio_end_at)
-            METRICS.add_latency("asr_queue", asr_started - vad_at)
-            try:
-                with model_lock:
-                    text = transcribe(model, audio, config, _lang_tracker)
-            except Exception as exc:
-                METRICS.count("asr_failed")
-                log(f"识别失败: {exc}")
-                continue
-            asr_done = time.monotonic()
-            METRICS.add_latency("asr", asr_done - asr_started)
-            if not text:
-                METRICS.count("asr_failed")
-                continue
-            if _looks_like_hallucination(text):
-                METRICS.count("asr_failed")
-                log(f"忽略疑似幻听字幕：{text}")
-                continue
-            if _find_runaway_repetition(text) is not None:
-                # Keep the audio so this exact decode can be replayed offline.
-                _save_debug_segment(audio, "repeat")
-            # A loop can leave a normal opening behind the flood, so trim rather
-            # than drop outright; an all-loop line trims to "".
-            text = _trim_runaway_repetition(text)
-            if not text:
-                METRICS.count("asr_failed")
-                log("整段为复读幻觉，已丢弃")
-                continue
-            METRICS.count("asr_ok")
-            log(f"识别 {len(audio) / SAMPLE_RATE:.2f}s: {text}")
+        def drop_old_chunks_locked() -> None:
+            """Keep at most MAX_PENDING_TRANSLATIONS VAD chunks pending.
 
-            # Every utterance gets a sequence number, and the overlay updates
-            # the line carrying it in place. That shows the raw transcript the
-            # moment ASR finishes (a second or two before the translation), and
-            # because the ASR worker is serial it also fixes the display order:
-            # translations finish out of order in the pool below, so without a
-            # key to update, a later utterance could be appended above an
-            # earlier one.
-            ui_push("line", {"seq": seq, "text": text, "pending": True})
-            now = time.monotonic()
-            METRICS.add_latency("first_text", now - audio_end_at)
-            job = {
-                "seq": seq,
-                "text": text,
-                "audio_end_at": audio_end_at,
-                "asr_done": asr_done,
-                "asr_s": asr_done - asr_started,
-                "first_partial": None,
-                "stale": False,
-                "future": None,
-            }
-            with pending_lock:
-                while len(pending_jobs) >= MAX_PENDING_TRANSLATIONS:
-                    _old_seq, old_job = pending_jobs.popitem(last=False)
+            One chunk can now produce several subtitle lines; dropping by
+            child count would lose the first lines of the chunk being added.
+            Drop the oldest whole chunk instead so a chunk is never torn.
+            """
+            while True:
+                chunk_ids = []
+                for pending in pending_jobs.values():
+                    chunk_id = pending.get("chunk_seq")
+                    if chunk_id not in chunk_ids:
+                        chunk_ids.append(chunk_id)
+                if len(chunk_ids) < MAX_PENDING_TRANSLATIONS:
+                    return
+                oldest = chunk_ids[0]
+                keys = [key for key, job in pending_jobs.items() if job.get("chunk_seq") == oldest]
+                for key in keys:
+                    old_job = pending_jobs.pop(key)
                     drop_stale(old_job)
-                pending_jobs[seq] = job
-                METRICS.count("translation_total")
-            last_partial = [0.0]
 
-            def on_partial(partial, _seq=seq, _job=job):
-                if _job.get("stale"):
+        def on_partial_for(job: dict, last_partial: list):
+            def on_partial(partial):
+                if job.get("stale"):
                     return
                 now = time.monotonic()
                 if now - last_partial[0] < PARTIAL_INTERVAL_S:
                     return
                 last_partial[0] = now
-                if _job.get("first_partial") is None:
-                    _job["first_partial"] = now - _job["audio_end_at"]
-                    METRICS.add_latency("first_partial", _job["first_partial"])
+                if job.get("first_partial") is None:
+                    job["first_partial"] = now - job["audio_end_at"]
+                    METRICS.add_latency("first_partial", job["first_partial"])
                 ui_push(
                     "line",
                     {
-                        "seq": _seq,
+                        "seq": job["seq"],
                         "text": _trim_runaway_repetition(partial),
                         "pending": True,
                     },
                 )
+            return on_partial
 
+        def on_done_for(job: dict):
             def on_done(future, _job=job):
                 try:
                     translation = future.result()
@@ -938,15 +924,102 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                         {"seq": _seq, "text": _text + "（翻译失败）", "pending": False},
                     )
                 report_metrics()
+            return on_done
 
+        def submit_translation(job: dict) -> None:
+            last_partial = [0.0]
             fut = executor.submit(
                 translator.translate_with_fallback,
-                text,
-                on_partial,
-                ordered_context.snapshot(seq),
+                job["text"],
+                on_partial_for(job, last_partial),
+                ordered_context.snapshot(job["seq"]),
             )
             job["future"] = fut
-            fut.add_done_callback(on_done)
+            fut.add_done_callback(on_done_for(job))
+
+        while True:
+            audio, audio_end_at, vad_at, seq = segments.get()
+            asr_started = time.monotonic()
+            METRICS.count("asr_total")
+            METRICS.add_latency("speech_end_to_vad", vad_at - audio_end_at)
+            METRICS.add_latency("asr_queue", asr_started - vad_at)
+            try:
+                with model_lock:
+                    raw_segments = transcribe_segments(model, audio, config, _lang_tracker)
+            except Exception as exc:
+                METRICS.count("asr_failed")
+                log(f"识别失败: {exc}")
+                continue
+            asr_done = time.monotonic()
+            METRICS.add_latency("asr", asr_done - asr_started)
+            raw_segments = [s for s in raw_segments if s.get("text")]
+            joined_text = "".join(s["text"] for s in raw_segments).strip()
+            if not joined_text:
+                METRICS.count("asr_failed")
+                continue
+            if _looks_like_hallucination(joined_text):
+                METRICS.count("asr_failed")
+                log(f"忽略疑似幻听字幕：{joined_text}")
+                continue
+            if _find_runaway_repetition(joined_text) is not None:
+                # Keep the audio so this exact decode can be replayed offline.
+                _save_debug_segment(audio, "repeat")
+            # A loop can leave a normal opening behind the flood, so trim rather
+            # than drop outright; an all-loop line trims to "".
+            trimmed_joined = _trim_runaway_repetition(joined_text)
+            if not trimmed_joined:
+                METRICS.count("asr_failed")
+                log("整段为复读幻觉，已丢弃")
+                continue
+            if trimmed_joined != joined_text:
+                # Rare decoder loop: fall back to the old single trimmed line.
+                parts = [{"text": trimmed_joined, "start": 0.0, "end": len(audio) / SAMPLE_RATE}]
+            else:
+                parts = [
+                    {"text": s["text"].strip(), "start": s["start"], "end": s["end"]}
+                    for s in raw_segments
+                    if s["text"].strip()
+                ]
+            if not parts:
+                METRICS.count("asr_failed")
+                continue
+            METRICS.count("asr_ok")
+            duration_s = len(audio) / SAMPLE_RATE
+            log(
+                f"识别 {duration_s:.2f}s（{len(parts)} 条）: "
+                + " | ".join(p["text"] for p in parts)
+            )
+
+            # Each Whisper sentence segment becomes its own subtitle line, with
+            # child seqs seq+0..seq+N-1 (VAD allocates base seqs by SEQ_STRIDE).
+            # Raw text for all parts is shown immediately; each part then gets
+            # its own translation job, exactly like a single-line utterance did.
+            now = time.monotonic()
+            for i, part in enumerate(parts):
+                part["seq"] = seq + i
+                ui_push("line", {"seq": part["seq"], "text": part["text"], "pending": True})
+            METRICS.add_latency("first_text", now - audio_end_at)
+
+            jobs = []
+            with pending_lock:
+                drop_old_chunks_locked()
+                for part in parts:
+                    job = {
+                        "seq": part["seq"],
+                        "chunk_seq": seq,
+                        "text": part["text"],
+                        "audio_end_at": audio_end_at,
+                        "asr_done": asr_done,
+                        "asr_s": asr_done - asr_started,
+                        "first_partial": None,
+                        "stale": False,
+                        "future": None,
+                    }
+                    pending_jobs[job["seq"]] = job
+                    jobs.append(job)
+                    METRICS.count("translation_total")
+            for job in jobs:
+                submit_translation(job)
 
     def preview_worker() -> None:
         # Per-utterance preview state: language gate + last raw/accepted text for

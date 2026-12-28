@@ -11,6 +11,7 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 - 本地 Whisper ASR（`faster-whisper` / CTranslate2，GPU float16；可回退 CPU int8）
 - DeepSeek 流式翻译，或本地 Ollama（HY-MT1.5-1.8B）翻译；中文源↔中文目标自动跳过翻译
 - **桌面悬浮字幕**：可移动 / 缩放 / 点击穿透，整句或实时草稿（0.8s 前缀）
+- **自然短句拆条（桌面版）**：一个 VAD 语音段会按 Whisper 自带的句段边界拆成多条短字幕，不再只能整段 8 秒一条；剪掉停顿的口播/解说视频也能按自然句显示（8 秒兜底切点仍可能切在句中；浏览器内字幕 server 模式暂未同步）
 - **Edge 扩展内字幕**：直接叠加在网页上（Manifest V3）
 - 音频来源可选 Edge 标签页（browser tabCapture）、扬声器/耳机 loopback、麦克风、单个应用
 - 设置面板：识别语言多选、目标语言、字幕更新方式、字号/透明度/框体样式、翻译场景等

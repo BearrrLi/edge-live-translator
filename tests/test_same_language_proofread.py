@@ -313,3 +313,92 @@ def test_same_chunk_subtitles_are_space_joined_and_chunks_keep_new_rows():
     assert [e["chunk"] for e in ov.lines] == [100, 100]
     assert ov.lines[0]["text"] == "第一句译文" and ov.lines[0]["pending"] is False
     assert _compose_subtitle_text(ov.lines) == "第一句译文 第二句 …"
+
+
+class _WrappingCanvas:
+    """Minimal stand-in for tk.Canvas that wraps text by pixel width."""
+
+    def __init__(self, *, line_height=33, char_width=10):
+        self.line_height = line_height
+        self.char_width = char_width
+        self.items = {}
+        self._next = 0
+
+    def delete(self, item):
+        if item == "all":
+            self.items.clear()
+        else:
+            self.items.pop(item, None)
+
+    def create_text(self, x, y, **options):
+        self._next += 1
+        self.items[self._next] = dict(options, x=x, y=y)
+        return self._next
+
+    def bbox(self, item):
+        it = self.items[item]
+        chars_per_line = max(1, int(it["width"]) // self.char_width)
+        lines = sum(
+            max(1, (len(part) + chars_per_line - 1) // chars_per_line)
+            for part in it["text"].split("\n")
+        )
+        return (
+            it["x"] - it["width"] // 2,
+            it["y"] - lines * self.line_height,
+            it["x"] + it["width"] // 2,
+            it["y"],
+        )
+
+
+def test_resize_uses_measured_subtitle_height_not_an_entry_count():
+    """Regression: after a corner resize the box showed only a few of the newest
+    rows with a large blank above them.
+
+    At 125% DPI a 16pt Tk font has a 33px linespace (the old line_height guess
+    was 23), and several entries from the same VAD chunk share one paragraph.
+    Both made the entry count far too small.  The fitting must measure the
+    rendered text height so the newest rows fill the box again.
+    """
+    from overlay import SubtitleOverlay
+
+    ov = object.__new__(SubtitleOverlay)
+    ov.scale = 1.25
+    ov.font_size = 13
+    ov._refresh_font_metrics()
+    ov.width = 1613
+    ov.height = 374
+    ov.pad = 20
+    ov.top_bar = 35
+    ov.radius = 20
+    ov.frame_style = "rounded"
+    ov.text_color = "#ffffff"
+    ov.status = "正在启动…"
+    ov._anim_collapse = 0.0
+    ov._collapsed = False
+    ov._last_draw_sig = None
+    ov.draft = None
+    ov.text_canvas = _WrappingCanvas(line_height=33, char_width=10)
+    ov.lines = [
+        {"seq": i, "text": f"第{i:02d}句字幕", "pending": False, "chunk": i // 4}
+        for i in range(60)
+    ]
+
+    ov._draw_text()
+    item = ov.text_canvas.items[ov._text_item]
+    paragraphs = item["text"].split("\n")
+    # (354 bottom - 35 top bar) // 33 = 9 display rows must be filled.
+    assert len(paragraphs) == 9
+    assert "第24句字幕" in item["text"]  # oldest visible entry fills the box again
+    assert "第23句字幕" not in item["text"]
+    bbox = ov.text_canvas.bbox(ov._text_item)
+    assert bbox[1] >= ov.top_bar
+    assert bbox[1] - ov.top_bar < 33  # less than one spare row, not a large blank
+
+    # Shrinking the box again must drop rows rather than keep the cached text.
+    ov.height = 250
+    ov._last_draw_sig = None
+    ov._draw_text()
+    item = ov.text_canvas.items[ov._text_item]
+    assert len(item["text"].split("\n")) == 5
+    bbox = ov.text_canvas.bbox(ov._text_item)
+    assert bbox[1] >= ov.top_bar and bbox[1] - ov.top_bar < 33

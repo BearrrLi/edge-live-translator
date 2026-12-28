@@ -83,7 +83,6 @@ HANDLE_HIT = 34
 PADDING = 16
 TOP_BAR = 28
 MOVE_BAR_HALF = 26
-LINE_SPACING = 1.45
 
 BORDER_THICKNESS = 2.0
 HANDLE_THICKNESS = 4.0
@@ -1333,7 +1332,6 @@ class SubtitleOverlay:
 
     def _refresh_font_metrics(self) -> None:
         self.font = (FONT_FAMILY, int(self.font_size * self.scale), FONT_WEIGHT)
-        self.line_height = int(self.font_size * self.scale * LINE_SPACING)
 
     def _apply_opacity(self) -> None:
         c = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
@@ -1652,20 +1650,16 @@ class SubtitleOverlay:
             capstyle=tk.ROUND, tags="chrome",
         )
 
-    def _visible_rows(self) -> int:
-        usable = self.height - self.top_bar - self.pad * 2
-        return max(1, int(usable // self.line_height))
-
     def _draw_text(self) -> None:
         if getattr(self, "_anim_collapse", 0.0) > 0.001 or self._collapsed:
             return
         c = self.text_canvas
         # poll_ui drains many events per tick; skip rebuilding the canvas when
         # the visible state did not change (e.g. a duplicate streaming chunk).
+        line_sig = tuple((e.get("seq"), e.get("text"), bool(e.get("pending")), e.get("chunk")) for e in self.lines)
         sig = (
             self.font_size, self.width, self.height, self.text_color, self.status,
-            self._frame_radius(),
-            tuple((e.get("seq"), e.get("text"), bool(e.get("pending")), e.get("chunk")) for e in self.lines),
+            self._frame_radius(), line_sig,
             None if self.draft is None else (self.draft.get("seq"), self.draft.get("text")),
         )
         if sig == getattr(self, "_last_draw_sig", None):
@@ -1673,15 +1667,10 @@ class SubtitleOverlay:
         self._last_draw_sig = sig
         c.delete("all")
         self._text_item = None
-        rows = self._visible_rows()
-        visible = self.lines[-rows:]
-        is_status = not visible and self.draft is None
-        if is_status:
-            text = self.status
-        else:
-            # A pending entry is still the raw transcript or a partially
-            # streamed translation; the ellipsis marks it as not yet final.
-            text = _compose_subtitle_text(visible)
+        is_status = not self.lines and self.draft is None
+        # A pending entry is still the raw transcript or a partially streamed
+        # translation; the ellipsis marks it as not yet final.
+        text = self.status if is_status else ""
         rgb = _hex_to_rgb(self.text_color)
         if is_status:
             fill = "#%02x%02x%02x" % tuple(max(30, int(v * 0.75)) for v in rgb)
@@ -1705,22 +1694,77 @@ class SubtitleOverlay:
                 )
                 dbbox = c.bbox(draft_item)
                 draft_top = dbbox[1] if dbbox is not None else self.height - self.pad
-        if text:
+        if is_status and text:
             while True:
-                bottom_y = (draft_top - 4) if draft_top is not None else self.height - self.pad
                 item = c.create_text(
-                    self.width // 2, bottom_y, text=text, fill=fill,
+                    self.width // 2, self.height - self.pad, text=text, fill=fill,
                     font=(FONT_FAMILY, size, FONT_WEIGHT),
                     width=width, anchor="s", justify="center",
                 )
                 bbox = c.bbox(item)
                 if bbox is None or bbox[1] >= self.top_bar:
                     break
-                lines = text.split("\n")
-                if len(lines) > 1:
+                if size > min_size:
                     c.delete(item)
-                    text = "\n".join(lines[1:])
+                    size = max(min_size, int(size * 0.85))
                     continue
+                break
+            self._text_item = item
+        elif self.lines:
+            # Pick the newest suffix of the history by its measured height.
+            # Counting entries is wrong: entries from one VAD chunk form one
+            # space-joined paragraph that can wrap over several display rows,
+            # and Tk font sizes are points (so a fixed line_height guess also
+            # undercounts rows at 125% DPI).  Guessing rows left a large blank
+            # above the text after a corner-drag resize.
+            # Dragging only changes the height, so keep the measured candidate
+            # heights across redraws: a resize then needs no extra Tk layout.
+            fit_cache = getattr(self, "_fit_cache", None)
+            cache_key = (line_sig, width, self.font_size)
+            if not isinstance(fit_cache, dict) or fit_cache.get("key") != cache_key:
+                fit_cache = {"key": cache_key, "heights": {}}
+                self._fit_cache = fit_cache
+            heights = fit_cache["heights"]
+
+            def fit_start(bottom_y: int):
+                def fits(start: int) -> bool:
+                    key = (size, start)
+                    height = heights.get(key)
+                    if height is None:
+                        trial = c.create_text(
+                            self.width // 2, bottom_y,
+                            text=_compose_subtitle_text(self.lines[start:]), fill=fill,
+                            font=(FONT_FAMILY, size, FONT_WEIGHT),
+                            width=width, anchor="s", justify="center",
+                        )
+                        tb = c.bbox(trial)
+                        c.delete(trial)
+                        height = 0 if tb is None else tb[3] - tb[1]
+                        heights[key] = height
+                    return height <= bottom_y - self.top_bar
+
+                if not fits(len(self.lines) - 1):
+                    return None
+                lo, hi = 0, len(self.lines) - 1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if fits(mid):
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                return lo
+
+            while True:
+                bottom_y = (draft_top - 4) if draft_top is not None else self.height - self.pad
+                start = fit_start(bottom_y)
+                if start is not None:
+                    item = c.create_text(
+                        self.width // 2, bottom_y,
+                        text=_compose_subtitle_text(self.lines[start:]), fill=fill,
+                        font=(FONT_FAMILY, size, FONT_WEIGHT),
+                        width=width, anchor="s", justify="center",
+                    )
+                    break
                 if draft_item is not None:
                     # Extremely short window: finals win, the draft is hidden.
                     c.delete(draft_item)
@@ -1728,9 +1772,16 @@ class SubtitleOverlay:
                     draft_top = None
                     continue
                 if size > min_size:
-                    c.delete(item)
                     size = max(min_size, int(size * 0.85))
                     continue
+                # Even the newest entry alone is taller than the box at the
+                # minimum font size: keep it (clipped) instead of looping.
+                item = c.create_text(
+                    self.width // 2, bottom_y,
+                    text=_compose_subtitle_text(self.lines[-1:]), fill=fill,
+                    font=(FONT_FAMILY, size, FONT_WEIGHT),
+                    width=width, anchor="s", justify="center",
+                )
                 break
             self._text_item = item
         elif draft_item is not None:

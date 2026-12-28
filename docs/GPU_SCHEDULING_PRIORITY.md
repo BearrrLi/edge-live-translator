@@ -1,8 +1,10 @@
 # 保留硬件视频解码的同时，让 CUDA ASR 不拖卡视频
 
-这是一项 Windows 工程修复与可复现测量：**不关闭 Edge 的硬件加速，也不关闭视频硬解码**，只降低 ASR 进程的 Windows GPU 调度优先级（`D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL`）。
+这是一项 Windows 工程修复与可复现测量：**不关闭 Edge 的硬件加速，也不关闭视频硬解码**，只降低 ASR 进程的 Windows GPU 调度优先级：现默认 **`D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE`（0，最低）**，驱动拒绝时回退 `BELOW_NORMAL`。
 
 实现位置：`desktop/main.py` 的 `lower_gpu_scheduling_priority()`（在 `main()` 开头、创建 CUDA 上下文之前调用）。
+
+> **2026-12-28 后续更新**：4K AV1@30fps 视频下 `BELOW_NORMAL` 仍偶发长帧（同视频同 sentence：p95 42.8ms / max 181ms / >70ms 4 次），默认已改为 `IDLE(0)`（同条件 p95 37.5ms / max 48.5ms / >70ms 0 次，ASR p50≈634ms/p95≈960ms）。启动日志变为 `GPU 调度优先级：2 → 0（ASR 最低 IDLE，让出视频/合成）`。以下 BELOW_NORMAL 测试作为历史记录保留。
 
 ## 问题
 
@@ -56,10 +58,12 @@ gdi = ctypes.WinDLL("gdi32")
 setf = gdi.D3DKMTSetProcessSchedulingPriorityClass
 setf.argtypes = [ctypes.c_void_p, ctypes.c_int]
 setf.restype = ctypes.c_long
-rc = setf(ctypes.c_void_p(-1), 1)  # BELOW_NORMAL
+rc = setf(ctypes.c_void_p(-1), 0)  # IDLE（最低）
+if rc != 0:
+    rc = setf(ctypes.c_void_p(-1), 1)  # 驱动拒绝 IDLE 时回退 BELOW_NORMAL
 ```
 
-调用后读回并打印 `GPU 调度优先级：2 → 1（ASR 低于视频渲染）`；不可用或失败时只记日志，继续以默认优先级运行。无需管理员权限、不修改系统持久设置、随进程结束失效。
+调用后读回并打印 `GPU 调度优先级：2 → 0（ASR 最低 IDLE，让出视频/合成）`（回退时日志会注明）；不可用或失败时只记日志，继续以当前优先级运行。无需管理员权限、不修改系统持久设置、随进程结束失效。
 
 ## 为什么是这条路
 

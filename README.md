@@ -4,7 +4,7 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 
 支持 **Edge 标签页音频、系统/耳机回环、麦克风、单个应用音频**，可多选 20 种常见语言（中 / 英 / 日 / 韩 / 粤 / 法 / 德 / 西 / 俄 / 意 / 葡 / 阿 / 泰 / 越 / 尼 / 土 / 荷 / 波 / 乌 / 印）逐句识别；有「整句更新」和「实时前缀草稿」两种字幕更新方式。
 
-> 本仓库包含一项针对 Windows 的 GPU 调度修复：保留 Edge 的硬件加速与视频硬解码，只把 ASR 进程的 GPU 调度优先级设为 `BELOW_NORMAL`。在真实 Edge 上把「字幕更新时掉帧」从整句 10–12 帧 / 实时 79 帧（>50ms）降到 **0**，详见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
+> 本仓库包含一项针对 Windows 的 GPU 调度修复：保留 Edge 的硬件加速与视频硬解码，只把 ASR 进程的 GPU 调度优先级设为 `IDLE`（最低档；驱动拒绝时回退 `BELOW_NORMAL`）。在真实 Edge 上把「字幕更新时掉帧」从整句 10–12 帧 / 实时 79 帧（>50ms）降到 **0**，详见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
 
 ## 功能
 
@@ -16,7 +16,7 @@ Windows 上把正在播放的音频实时转成字幕并翻译：本地 **faster
 - 音频来源可选 Edge 标签页（browser tabCapture）、扬声器/耳机 loopback、麦克风、单个应用
 - 设置面板：识别语言多选（20 种单字网格）、目标语言（简/繁/英/日/韩）、字幕更新方式、同语言直出/同语校对、字号/透明度/框体样式、翻译场景等；普通 ↔ 详细页切换为 **0.24s / 60fps** 窗口尺寸与位置平滑过渡
 - 扩展：AudioWorklet 采集并回放原声；后端未启动时不启动 tabCapture，只亮 `!` 角标
-- **Windows GPU 调度优先级**：ASR 进程 `BELOW_NORMAL`，不抢占视频硬解/合成（默认启用）
+- **Windows GPU 调度优先级**：ASR 进程 `IDLE`（最低；失败回退 `BELOW_NORMAL`），不抢占视频硬解/合成（默认启用）
 - **20 种常见识别语言**：中 / 英 / 日 / 韩 / 粤 / 法 / 德 / 西 / 俄 / 意 / 葡 / 阿 / 泰 / 越 / 尼 / 土 / 荷 / 波 / 乌 / 印（单字按钮，11 列 × 2 行网格；鼠标悬停看全名）
 
 # 轻量便携版（推荐）
@@ -99,7 +99,7 @@ Edge/Chrome 在使用 `chrome.tabCapture` 抓标签页音频时，有一个浏�
 
 当 Edge 开着**硬件加速 + 视频硬解码**、同时 CUDA ASR 在 GPU 上解码时，视频会出现周期性的帧间隔尖峰和 dropped frames（实测 23s 整句 10–12 次 >50ms、实时模式 79 次 / dropped +31）。
 
-`desktop/main.py` 在 `main()` 开头调用 Windows 的 `D3DKMTSetProcessSchedulingPriorityClass`，把 **当前 ASR 进程的 GPU 调度优先级** 从 `NORMAL` 设为 `BELOW_NORMAL`（只影响 GPU 调度，不是 CPU 优先级；不需要管理员）。实测（真实 Edge、RTX 4060、硬件解码保持开启）：
+`desktop/main.py` 在 `main()` 开头调用 Windows 的 `D3DKMTSetProcessSchedulingPriorityClass`，把 **当前 ASR 进程的 GPU 调度优先级** 从 `NORMAL` 设为 **`IDLE`**（最低档；若驱动拒绝则回退 `BELOW_NORMAL`；只影响 GPU 调度，不是 CPU 优先级；不需要管理员）。下面的历史表是 2026-12-28 早先在 1080P 电影上 `BELOW_NORMAL` 的实测：
 
 | 场景（23s） | >50ms | dropped |
 | --- | ---: | ---: |
@@ -108,7 +108,9 @@ Edge/Chrome 在使用 `chrome.tabCapture` 抓标签页音频时，有一个浏�
 | 实时 · 默认 GPU NORMAL | 79 | +31 |
 | 实时 · GPU BELOW_NORMAL | **0** | **0** |
 
-启动日志会出现 `GPU 调度优先级：2 → 1（ASR 低于视频渲染）`。完整测量、对照实验、相关项目和限制见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
+**2026-12-28 后续（4K AV1@30fps 视频）**：1080p/H.264 仍偶发卡顿后，默认再降到 `IDLE(0)`。同视频同 `sentence` 的受控 A/B：`BELOW_NORMAL` p95 42.8ms / max 181ms / >70ms 4 次；`IDLE` p95 37.5ms / max 48.5ms / >70ms 0 次；`NORMAL` 更差（p95 96.9ms / max 205ms / >70ms 25 次，且 B 站 Dropped Frames 从 0 增长）。IDLE 期间 ASR p50≈634ms / p95≈960ms，仍正常。
+
+启动日志会出现 `GPU 调度优先级：2 → 0（ASR 最低 IDLE，让出视频/合成）`（IDLE 被拒则显示回退 BELOW_NORMAL）。完整测量、对照实验、相关项目和限制见 [docs/GPU_SCHEDULING_PRIORITY.md](docs/GPU_SCHEDULING_PRIORITY.md)。
 
 ## 配置
 
@@ -137,7 +139,7 @@ Edge/Chrome 在使用 `chrome.tabCapture` 抓标签页音频时，有一个浏�
 
 - 仅 Windows 桌面；GPU 调度优先级修复也是 Windows 专属（D3DKMT）。Linux/macOS 可在对应 GPU 调度器里找等价机制。
 - GPU 优先级实验为单机环境（RTX 4060 Laptop、Edge 159、驱动 32.0.16.1742、Windows 11 26100、B站 1080P 高码率）；其他 GPU/驱动/分辨率未做完整矩阵。
-- `BELOW_NORMAL` 是进程级设置、随进程退出失效；并把 ASR 放在游戏/视频之后。若游戏占满 GPU，ASR 可能变慢——这是有意的取舍。
+- GPU 调度优先级（现默认 `IDLE`，失败回退 `BELOW_NORMAL`）是进程级设置、随进程退出失效；并把 ASR 放在游戏/视频之后。若游戏占满 GPU，ASR 可能变慢——这是有意的取舍。
 - 实时模式每 0.8s 做一次语言检测 + 前缀解码，GPU 负载明显高于整句；不需要实时草稿可切回整句。
 - 未附带模型和测试媒体；首次需要联网下载模型。
 - 扩展的 tabCapture 受浏览器机制限制：刷新/跳转后需要重新点击图标；页面全屏时扩展字幕不可见。

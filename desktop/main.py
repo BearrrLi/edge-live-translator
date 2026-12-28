@@ -149,13 +149,17 @@ def log(message: str) -> None:
 
 
 def lower_gpu_scheduling_priority() -> None:
-    """Lower only this process's GPU scheduling class so ASR spares video decode.
+    """Give the ASR process the lowest Windows GPU scheduling class.
 
-    This is the Windows D3DKMT GPU scheduler priority, separate from CPU priority.
-    On the real Edge + RTX 4060 with Edge hardware acceleration and video decode
-    both ON, setting this from NORMAL to BELOW_NORMAL made 23s sentence and
-    realtime runs go from 10/79 frames >50ms (dropped +6/+31) to zero.  Keep it
-    best-effort: unsupported systems just log and continue at normal priority.
+    D3DKMTSetProcessSchedulingPriorityClass is a WDDM scheduling *class* for
+    this process (separate from CPU priority, no admin rights, resets on exit).
+    The original fix used BELOW_NORMAL(1), which removed dropped frames for a
+    1080p movie.  On a 4K AV1/30fps Bilibili video BELOW_NORMAL still showed
+    occasional long frames (p95 42.8ms, max 181ms, 4x >70ms in an 8s sample),
+    while IDLE(0) was smooth in the same controlled test (p95 37.5ms, max
+    48.5ms, 0x >70ms) with ASR still ~0.6-1.0s.  So IDLE is the default now;
+    if a driver rejects it we fall back to BELOW_NORMAL, then to NORMAL.
+    Best-effort only: unsupported systems keep running normally.
     """
     if os.name != "nt":
         return
@@ -169,16 +173,28 @@ def lower_gpu_scheduling_priority() -> None:
         setf.restype = ctypes.c_long
         before = ctypes.c_int(-1)
         getf(ctypes.c_void_p(-1), ctypes.byref(before))
-        rc = setf(ctypes.c_void_p(-1), 1)  # D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL
+        rc_idle = setf(ctypes.c_void_p(-1), 0)  # D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE
         after = ctypes.c_int(-1)
         getf(ctypes.c_void_p(-1), ctypes.byref(after))
-        if rc == 0:
-            log(f"GPU 调度优先级：{before.value} → {after.value}（ASR 低于视频渲染）")
-        else:
-            log(f"设置 GPU 调度优先级失败（NTSTATUS={rc}），沿用默认优先级")
+        if rc_idle == 0:
+            log(f"GPU 调度优先级：{before.value} → {after.value}（ASR 最低 IDLE，让出视频/合成）")
+            return
+        # IDLE rejected by this driver: fall back to BELOW_NORMAL(1).
+        rc_low = setf(ctypes.c_void_p(-1), 1)  # BELOW_NORMAL
+        after2 = ctypes.c_int(-1)
+        getf(ctypes.c_void_p(-1), ctypes.byref(after2))
+        if rc_low == 0:
+            log(
+                f"GPU 调度优先级：{before.value} → {after2.value}"
+                f"（IDLE 被拒 NTSTATUS={rc_idle}，回退 BELOW_NORMAL）"
+            )
+            return
+        log(
+            f"设置 GPU 调度优先级失败（IDLE NTSTATUS={rc_idle}，"
+            f"BELOW_NORMAL NTSTATUS={rc_low}），沿用当前优先级"
+        )
     except Exception as exc:
         log(f"GPU 调度优先级不可用（{exc}），沿用默认优先级")
-
 
 def load_settings() -> dict:
     return read_json_file(SETTINGS_PATH)

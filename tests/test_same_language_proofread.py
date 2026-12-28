@@ -128,17 +128,24 @@ def test_overlay_same_language_mode_and_new_language_setter():
 def test_overlay_level_mapping_makes_ball_grow_with_audio_and_fall_on_silence():
     from overlay import SubtitleOverlay
     ov = object.__new__(SubtitleOverlay)
+    ov._collapsed = True
+    ov._animating = False
     ov._level_target = 0.0
     ov._level_updated_at = 0.0
     ov.set_level(0.0)
     assert ov._level_target == 0.0
+    # New dB curve: quiet 0.04 stays mid-range, 0.10 is high but not pinned.
     ov.set_level(0.04)
     mid = ov._level_target
-    assert 0.45 < mid < 0.8
+    assert 0.35 < mid < 0.60
+    ov.set_level(0.10)
+    louder = ov._level_target
+    assert 0.75 < louder < 0.95
+    assert louder > mid
     ov.set_level(0.20)
     assert ov._level_target == 1.0
-    assert ov._level_target > mid > 0.0
-
+    ov.set_level(0.0)
+    assert ov._level_target == 0.0
 
 def test_overlay_effective_radius_morphs_to_circle_when_collapsing():
     from overlay import SubtitleOverlay
@@ -198,30 +205,84 @@ def test_expanded_geometry_is_centred_on_dragged_ball():
     assert g[2:] == (1695, 249)
 
 
-def test_ball_volume_dynamics_are_more_sensitive():
+def test_ball_volume_dynamics_use_a_smooth_spring_and_ignore_expanded_state():
     import overlay
     ov = object.__new__(overlay.SubtitleOverlay)
     ov.scale = 1.25
+    ov._collapsed = True
+    ov._animating = False
     ov._level_value = 0.0
     ov._level_target = 0.0
+    ov._level_velocity = 0.0
     ov._level_updated_at = 0.0
-    # Ordinary speech now sweeps most of the dot instead of sitting mid-range.
-    ov.set_level(0.04)
-    assert ov._level_target >= 0.70
-    # Attack reacts within the first 60fps frame (old factor was 0.45).
-    ov._level_value = 0.0
+    # Spring attack: first 60fps frame is a small step, not an instant jump;
+    # ~14 frames later it has smoothly reached ~90% of the target.
+    ov._level_target = 0.6
     first = ov._advance_level()
-    assert first >= 0.60
-    # Release falls much faster too, while still smooth (old factor 0.12).
-    ov._level_value = 1.0
-    ov._level_target = 0.0
-    assert ov._advance_level() <= 0.70
-    # Three quick frames at most of the way to target: visibly responsive.
-    ov._level_value = 0.0
-    ov._level_target = 0.8
-    for _ in range(3):
+    assert 0.05 < first < 0.30
+    ov._level_value = first
+    for _ in range(13):
         ov._level_value = ov._advance_level()
-    assert ov._level_value >= 0.79
-    # The dot range itself was widened a little for more visible travel.
-    ov._level_value = 0.80
-    assert ov._ball_dot_radius() > 12.0
+    assert ov._level_value >= 0.55
+    assert ov._level_value <= 0.62  # essentially no overshoot
+    # Spring release is also continuous (not a one-frame snap).
+    ov._level_value = 0.6
+    ov._level_velocity = 0.0
+    ov._level_target = 0.0
+    first_rel = ov._advance_level()
+    assert 0.30 < first_rel < 0.58
+    ov._level_value = first_rel
+    for _ in range(18):
+        ov._level_value = ov._advance_level()
+    assert ov._level_value <= 0.05
+    # While the translation box is expanded, volume-ball work is skipped.
+    ov._collapsed = False
+    ov._animating = False
+    ov._level_target = 0.33
+    ov.set_level(0.10)
+    assert ov._level_target == 0.33
+
+
+def test_anim_loop_is_scheduled_only_when_collapsing_or_collapsed():
+    import overlay
+    calls = []
+    class FakeRoot:
+        def after(self, ms, fn):
+            calls.append((ms, fn))
+            return "after-id"
+    ov = object.__new__(overlay.SubtitleOverlay)
+    ov.root = FakeRoot()
+    ov._anim_after = None
+    ov._collapsed = False
+    ov._animating = False
+    ov._ensure_anim_loop()
+    assert calls == []  # expanded: no 16ms volume/animation loop at all
+    ov._collapsed = True
+    ov._ensure_anim_loop()
+    assert len(calls) == 1 and calls[0][0] == overlay.ANIM_FRAME_MS
+    ov._ensure_anim_loop()
+    assert len(calls) == 1  # no duplicate timers
+
+
+def test_same_chunk_subtitles_are_space_joined_and_chunks_keep_new_rows():
+    from overlay import _compose_subtitle_text
+    entries = [
+        {"seq": 101, "text": "第一句", "pending": False, "chunk": 100},
+        {"seq": 102, "text": "第二句", "pending": True, "chunk": 100},
+        {"seq": 201, "text": "下一段", "pending": False, "chunk": 200},
+    ]
+    assert _compose_subtitle_text(entries) == "第一句 第二句 …\n下一段"
+    # push_line carries chunk through pending -> translated upserts.
+    from overlay import SubtitleOverlay
+    ov = object.__new__(SubtitleOverlay)
+    ov.lines = []
+    ov.draft = None
+    ov._last_final_seq = None
+    ov._finalized_seqs = set()
+    ov._draw_text = lambda: None
+    ov.push_line("第一句", seq=101, pending=True, chunk=100)
+    ov.push_line("第二句", seq=102, pending=True, chunk=100)
+    ov.push_line("第一句译文", seq=101, pending=False, chunk=100)
+    assert [e["chunk"] for e in ov.lines] == [100, 100]
+    assert ov.lines[0]["text"] == "第一句译文" and ov.lines[0]["pending"] is False
+    assert _compose_subtitle_text(ov.lines) == "第一句译文 第二句 …"

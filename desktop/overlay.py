@@ -17,6 +17,7 @@ Interactions:
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 import tkinter as tk
 from tkinter import font as tkfont
@@ -62,14 +63,17 @@ PAGE_ANIM_S = 0.24
 BALL_DIAMETER = 43
 BALL_VOLUME_MIN = 2.8
 BALL_VOLUME_MAX = 14.5
-# Level mapping / dynamics.  Normalised level = (RMS - floor) / span; the span
-# is tuned so ordinary speech (RMS ~0.03-0.06) already sweeps most of the dot.
-BALL_LEVEL_RMS_FLOOR = 0.0015
-BALL_LEVEL_RMS_SPAN = 0.050
-BALL_LEVEL_ATTACK = 0.80   # per 60fps frame when getting louder
-BALL_LEVEL_RELEASE = 0.35  # per 60fps frame when getting quieter
+# Volume mapping: dB scale over a wide speech range.  -38 dB (~0.013) is the
+# floor, -16 dB (~0.16) is full scale; ambient / music stays small, and normal
+# dialogue sits mid-range instead of pinning the dot to the edge.
+BALL_LEVEL_DB_FLOOR = -38.0
+BALL_LEVEL_DB_CEIL = -16.0
+# Critically-ish damped spring at 60fps: continuous glide instead of stepping.
+BALL_LEVEL_OMEGA = 30.0
+BALL_LEVEL_ZETA = 0.92
+BALL_LEVEL_DT = 1.0 / 60.0
 # Below this normalised level there is no audible input -> hide the centre dot.
-BALL_VOLUME_DOT_MIN_LEVEL = 0.025
+BALL_VOLUME_DOT_MIN_LEVEL = 0.05
 
 CORNER_RADIUS = 16
 HANDLE_HIT = 34
@@ -240,6 +244,29 @@ def _draw_round_rect(canvas, x1, y1, x2, y2, r, fill, outline, width, tags):
                 style=tk.ARC, outline=outline, width=width, tags=tags,
             )
 
+
+def _compose_subtitle_text(entries: list[dict]) -> str:
+    """Join one VAD chunk's child lines with spaces; chunks stay on new rows.
+
+    Natural sentence splitting produces several child subtitles per chunk at
+    once.  Showing each child as a separate row made the box jump by several
+    rows in one instant; space-joining children of the same chunk turns that
+    into one flowing paragraph while each child still updates in place as its
+    translation arrives.
+    """
+    groups: list[tuple[object, list[str]]] = []
+    for entry in entries:
+        rendered = _render_line(entry)
+        if not rendered:
+            continue
+        chunk = entry.get("chunk")
+        if chunk is None:
+            chunk = ("seq", entry.get("seq"))
+        if groups and groups[-1][0] == chunk:
+            groups[-1][1].append(rendered)
+        else:
+            groups.append((chunk, [rendered]))
+    return "\n".join(" ".join(parts) for _chunk, parts in groups)
 
 def _source_label(option: str) -> str:
     """Display name for an audio-source option (mirrors main.source_label)."""
@@ -1240,7 +1267,10 @@ class SubtitleOverlay:
         self._expanded_geom = None
         self._level_target = 0.0
         self._level_value = 0.0
+        self._level_velocity = 0.0
         self._level_updated_at = 0.0
+        self._anim_after = None
+        self._ball_chrome_item = None
 
         self.root = tk.Tk()
         self.root.title("Live Translator")
@@ -1295,7 +1325,6 @@ class SubtitleOverlay:
         _set_click_through(self.text_win, True)
         self._layer_through = True
         self.root.after(150, self._tick)
-        self.root.after(ANIM_FRAME_MS, self._anim_tick)
 
     # ------------------------------------------------------------------ state
 
@@ -1513,15 +1542,28 @@ class SubtitleOverlay:
 
     def _draw_chrome(self) -> None:
         c = self.canvas
-        c.delete("chrome")
         w, h = self.width, self.height
         inset = max(1, int(self.scale))
         anim = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
         if anim >= 0.999 and self._collapsed:
+            # Steady ball: only swap the cached image on the existing canvas
+            # item; deleting/recreating the whole chrome every 60fps frame is
+            # expensive and causes visible flicker.
             image = self._ball_chrome_sprite(self._ball_dot_radius())
-            c.create_image(0, 0, anchor="nw", image=image, tags="chrome")
+            item = getattr(self, "_ball_chrome_item", None)
+            if item is not None:
+                try:
+                    c.itemconfigure(item, image=image)
+                    return
+                except tk.TclError:
+                    self._ball_chrome_item = None
+            c.delete("chrome")
+            self._ball_chrome_item = c.create_image(0, 0, anchor="nw", image=image, tags="chrome")
             return
-        if anim > 0.001:            # Collapse transition / collapsed ball: a white ring with the same
+        self._ball_chrome_item = None
+        c.delete("chrome")
+        if anim > 0.001:
+            # Collapse transition / collapsed ball: a white ring with the same
             # thickness as the normal white frame handles, on the normal
             # transparent background.  A centre ball follows the input level.
             lw = max(3, int(HANDLE_THICKNESS * self.scale))
@@ -1599,7 +1641,7 @@ class SubtitleOverlay:
         sig = (
             self.font_size, self.width, self.height, self.text_color, self.status,
             self._frame_radius(),
-            tuple((e.get("seq"), e.get("text"), bool(e.get("pending"))) for e in self.lines),
+            tuple((e.get("seq"), e.get("text"), bool(e.get("pending")), e.get("chunk")) for e in self.lines),
             None if self.draft is None else (self.draft.get("seq"), self.draft.get("text")),
         )
         if sig == getattr(self, "_last_draw_sig", None):
@@ -1615,7 +1657,7 @@ class SubtitleOverlay:
         else:
             # A pending entry is still the raw transcript or a partially
             # streamed translation; the ellipsis marks it as not yet final.
-            text = "\n".join(_render_line(entry) for entry in visible)
+            text = _compose_subtitle_text(visible)
         rgb = _hex_to_rgb(self.text_color)
         if is_status:
             fill = "#%02x%02x%02x" % tuple(max(30, int(v * 0.75)) for v in rgb)
@@ -1940,15 +1982,24 @@ class SubtitleOverlay:
         self._after_setting_change("audio_device", name)
 
     def set_level(self, rms: float) -> None:
-        """Feed the latest input RMS to the collapsed-ball volume indicator."""
+        """Feed input RMS (zero when VAD hears no speech) for the volume dot.
+
+        Volume-ball work is skipped entirely while the expanded translation
+        box is showing; after collapsing there is an expected short delay
+        until the next level event arrives.
+        """
+        if not (self._collapsed or self._animating):
+            return
         try:
             value = float(rms)
         except (TypeError, ValueError):
             return
-        # Observed speech RMS ~0.04-0.06; the tighter span makes small changes
-        # in loudness move the centre dot visibly (quick, sensitive response).
+        # dB scale: -38 dB floor .. -16 dB full scale.  This spreads normal
+        # speech over most of the travel without letting it pin at the edge.
+        db = 20.0 * math.log10(max(value, 1e-6))
         self._level_target = max(
-            0.0, min(1.0, (value - BALL_LEVEL_RMS_FLOOR) / BALL_LEVEL_RMS_SPAN)
+            0.0,
+            min(1.0, (db - BALL_LEVEL_DB_FLOOR) / (BALL_LEVEL_DB_CEIL - BALL_LEVEL_DB_FLOOR)),
         )
         self._level_updated_at = time.monotonic()
 
@@ -1975,7 +2026,14 @@ class SubtitleOverlay:
         bx = max(0, min(cx - d // 2, max(0, sw - d)))
         by = max(0, min(cy - d // 2, max(0, sh - d)))
         self._collapsed = True
+        # Reset the volume state: the first fresh level event arrives with the
+        # next 100 ms audio block (a short accepted delay after collapsing).
+        self._level_target = 0.0
+        self._level_value = 0.0
+        self._level_velocity = 0.0
+        self._level_updated_at = 0.0
         self._begin_geom_anim((bx, by, d, d), True)
+        self._ensure_anim_loop()
         self._apply_opacity()
 
     def _start_expand(self) -> None:
@@ -1987,17 +2045,40 @@ class SubtitleOverlay:
         self._begin_geom_anim(target, False)
         self._apply_opacity()
 
-    def _advance_level(self) -> float:
-        """One 60fps volume step: fast attack, still-quick release."""
+    def _ensure_anim_loop(self) -> None:
+        """Start the 60fps loop only while collapsing / collapsed."""
+        if not (self._animating or self._collapsed):
+            return
+        if getattr(self, "_anim_after", None) is None:
+            try:
+                self._anim_after = self.root.after(ANIM_FRAME_MS, self._anim_tick)
+            except tk.TclError:
+                self._anim_after = None
+
+    def _advance_level(self, dt: float | None = None) -> float:
+        """One 60fps spring step: fast response with continuous glide."""
         target = self._level_target
         cur = self._level_value
-        k = BALL_LEVEL_ATTACK if target > cur else BALL_LEVEL_RELEASE
-        return cur + (target - cur) * k
+        vel = float(getattr(self, "_level_velocity", 0.0))
+        step = BALL_LEVEL_DT if dt is None else max(1e-4, float(dt))
+        omega = BALL_LEVEL_OMEGA
+        accel = omega * omega * (target - cur) - 2.0 * BALL_LEVEL_ZETA * omega * vel
+        vel += accel * step
+        nxt = cur + vel * step
+        if nxt < 0.0:
+            nxt, vel = 0.0, max(0.0, vel)
+        elif nxt > 1.0:
+            nxt, vel = 1.0, min(0.0, vel)
+        if abs(target - nxt) < 0.0008 and abs(vel) < 0.01:
+            nxt, vel = target, 0.0
+        self._level_velocity = vel
+        return nxt
 
     def _anim_tick(self) -> None:
+        self._anim_after = None
         try:
             # If audio stops arriving (paused capture / disconnected extension),
-            # let the centre ball fall back to its quiet minimum.
+            # let the centre dot fall back to hidden.
             if self._level_target > 0.0 and time.monotonic() - self._level_updated_at > 0.45:
                 self._level_target = 0.0
             if self._animating:
@@ -2025,27 +2106,19 @@ class SubtitleOverlay:
                     self._raise_layers()
                     self._sync_click_through()
             elif self._collapsed:
-                target = self._level_target
+                # Volume-ball dynamics run ONLY in the collapsed state.
                 cur = self._level_value
                 new = self._advance_level()
-                if abs(new - cur) > 0.0008:
-                    self._level_value = new
+                self._level_value = new
+                if abs(new - cur) > 0.0004:
                     self._draw_chrome()
-                else:
-                    self._level_value = target
-            else:
-                # Keep the smoothed level roughly current while expanded so
-                # re-collapsing reacts immediately to the live loudness.
-                self._level_value = self._advance_level()
         except tk.TclError:
             pass
         finally:
-            try:
-                self.root.after(ANIM_FRAME_MS, self._anim_tick)
-            except tk.TclError:
-                pass
+            if self._animating or self._collapsed:
+                self._ensure_anim_loop()
 
-    # ------------------------------------------------------------------ events
+    # ------------------------------------------------------------------ events    # ------------------------------------------------------------------ events
 
     def _hit_corner(self, x: int, y: int):
         m = self.handle_hit
@@ -2287,7 +2360,7 @@ class SubtitleOverlay:
         self.draft = {"seq": seq, "text": text, "at": now}
         self._draw_text()
 
-    def push_line(self, text: str, seq: int | None = None, pending: bool = False) -> None:
+    def push_line(self, text: str, seq: int | None = None, pending: bool = False, chunk: int | None = None) -> None:
         """Append a line, or update the one already carrying this seq.
 
         Passing a seq turns the call into an upsert: the first push shows the
@@ -2313,9 +2386,14 @@ class SubtitleOverlay:
                 if entry.get("seq") == seq:
                     entry["text"] = text
                     entry["pending"] = pending
+                    if chunk is not None:
+                        entry["chunk"] = chunk
                     self._draw_text()
                     return
-        self.lines.append({"seq": seq, "text": text, "pending": pending})
+        self.lines.append({
+            "seq": seq, "text": text, "pending": pending,
+            "chunk": chunk if chunk is not None else seq,
+        })
         if len(self.lines) > 60:
             self.lines = self.lines[-60:]
         self._draw_text()

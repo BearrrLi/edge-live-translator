@@ -61,6 +61,9 @@ PARTIAL_INTERVAL_S = 0.08
 # "Realtime" subtitle mode: re-decode the in-progress speech every 0.8s and
 # show a blue draft. Default is "sentence" (wait for the whole VAD segment).
 PREVIEW_INTERVAL_S = 0.8
+# Keep the volume-ball input alive across the short gaps between syllables /
+# VAD scans; without speech it is fed 0 so ambient music cannot grow the dot.
+SPEECH_LEVEL_HOLD_S = 0.30
 # Sequence numbers are allocated in blocks of this size per VAD utterance so
 # one utterance can split into several child subtitle lines (seq + 0..N-1)
 # without colliding with the next utterance's seq.
@@ -686,6 +689,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
         last_level_report = time.monotonic()
         pending_seq = None
         pending_next_preview_s = PREVIEW_INTERVAL_S
+        speech_until = 0.0
         while True:
             block = audio_blocks.get()
             # Rebuild the VAD settings each round so panel changes apply live.
@@ -701,15 +705,17 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
             ongoing_margin = min_silence_samples - speech_pad_samples
             # Report the input level every few seconds: this tells apart "no
             # audio is being captured" from "audio arrives but VAD filters it".
+            block_rms = None
             if block.size:
                 block_rms = float(np.sqrt(np.mean(block ** 2)))
-                # Even while the overlay is collapsed to a ball the VAD worker
-                # keeps running; feed it the live input level for the volume dot.
-                ui_push("level", block_rms)
                 level_sum += block_rms
                 level_peak = max(level_peak, float(np.max(np.abs(block))))
                 level_blocks += 1
             now = time.monotonic()
+            # Volume ball: only expose loudness while the VAD hears speech.
+            # Ambient music / sound effects without speech must not grow the dot.
+            if block_rms is not None:
+                ui_push("level", block_rms if now <= speech_until else 0.0)
             if now - last_level_report >= 5.0:
                 average = level_sum / level_blocks if level_blocks else 0.0
                 log(f"输入电平：平均 RMS {average:.4f}，峰值 {level_peak:.4f}")
@@ -739,6 +745,13 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
             except Exception:
                 found = []
             detected_at = time.monotonic()
+            if found:
+                # Hold the dot across short pauses/syllable gaps; the next VAD
+                # scan is at most ~250 ms away.  The current block is pushed
+                # immediately so the ball starts without waiting for the next one.
+                speech_until = detected_at + SPEECH_LEVEL_HOLD_S
+                if block_rms is not None:
+                    ui_push("level", block_rms)
             emitted = 0
             ongoing = None
             for segment in found:
@@ -868,6 +881,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                         "seq": job["seq"],
                         "text": _trim_runaway_repetition(partial),
                         "pending": True,
+                        "chunk": job.get("chunk_seq"),
                     },
                 )
             return on_partial
@@ -924,7 +938,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                             else None
                         ),
                     )
-                    ui_push("line", {"seq": _seq, "text": display, "pending": False})
+                    ui_push("line", {"seq": _seq, "text": display, "pending": False, "chunk": _job.get("chunk_seq")})
                 else:
                     # Keep the raw transcript instead of removing the line. A
                     # transient API failure should not erase what was said.
@@ -943,7 +957,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
                     log(f"翻译未产出有效译文（{reason}），保留原文显示")
                     ui_push(
                         "line",
-                        {"seq": _seq, "text": _text + "（翻译失败）", "pending": False},
+                        {"seq": _seq, "text": _text + "（翻译失败）", "pending": False, "chunk": _job.get("chunk_seq")},
                     )
                 report_metrics()
             return on_done
@@ -1021,7 +1035,7 @@ def start_pipeline(model, translator, config, ui_push, blocks=None) -> None:
             now = time.monotonic()
             for i, part in enumerate(parts):
                 part["seq"] = seq + i
-                ui_push("line", {"seq": part["seq"], "text": part["text"], "pending": True})
+                ui_push("line", {"seq": part["seq"], "text": part["text"], "pending": True, "chunk": seq})
             METRICS.add_latency("first_text", now - audio_end_at)
 
             jobs = []
@@ -1359,6 +1373,7 @@ def main() -> None:
                             payload.get("text", ""),
                             seq=payload.get("seq"),
                             pending=bool(payload.get("pending")),
+                            chunk=payload.get("chunk"),
                         )
                     else:
                         overlay.push_line(payload)

@@ -582,45 +582,39 @@ class SettingsPanel:
         y += line_h + int(6 * s)
         x = pad
         mode_w = (width - pad * 2 - gap) // 2
+        update_tips = {
+            "sentence": "整句更新：等整句说完后再显示最终字幕；更稳定、省算力。",
+            "realtime": "实时更新：说话中每 0.8 秒显示蓝色临时原文，句末用定稿替换；更早看到但会改字，约 4 倍 ASR 耗时。",
+        }
         for mode in SUBTITLE_UPDATE_MODES:
             buttons.append(
                 (x, y, x + mode_w, y + row_h, "update_" + mode,
                  SUBTITLE_UPDATE_MODE_LABELS[mode])
             )
+            tip = update_tips.get(mode)
+            if tip:
+                tooltips.append((x, y, x + mode_w, y + row_h, tip))
             x += mode_w + gap
-        tooltips.append((
-            pad, y, width - pad, y + row_h,
-            "整句更新：整句说完再显示（当前行为，稳定省算力）；"
-            "实时更新：说话中每0.8s 显示蓝色临时原文，句末用定稿替换（更早看到，但会改字、约4倍ASR耗时）",
-        ))
-        y += row_h + int(6 * s)
-        labels.append((
-            pad, y + line_h // 2,
-            "整句：等整句说完；实时：0.8s 前缀草稿，会更早但会改字", "w",
-        ))
-        y += line_h + int(14 * s)
+        y += row_h + int(16 * s)
 
         labels.append((pad, y + line_h // 2, "同语言处理", "w"))
         y += line_h + int(6 * s)
         x = pad
         same_w = (width - pad * 2 - gap) // 2
+        same_tips = {
+            "direct": "同语直出：源语言=目标语言时直接显示识别原文（不调模型，最快）。",
+            "proofread": "同语校对：用当前翻译引擎只修正错字/漏字/重复/标点/断句，不翻译；会多一次模型调用，慢一些。",
+        }
         for mode in SAME_LANGUAGE_MODES:
             buttons.append((
                 x, y, x + same_w, y + row_h, "same_lang_" + mode,
                 SAME_LANGUAGE_MODE_LABELS[mode],
             ))
+            tip = same_tips.get(mode)
+            if tip:
+                tooltips.append((x, y, x + same_w, y + row_h, tip))
             x += same_w + gap
-        tooltips.append((
-            pad, y, width - pad, y + row_h,
-            "同语直出：源语言=目标语言时直接显示识别原文（不调模型，最快）。"
-            "同语校对：用当前翻译引擎只修正错字/漏字/重复/标点/断句，不翻译；会多一次模型调用，慢一些。",
-        ))
-        y += row_h + gap
-        labels.append((
-            pad, y + line_h // 2,
-            "同语直出：显示原文；同语校对：模型只校对，不翻译（会多一次调用）", "w",
-        ))
-        y += line_h + int(12 * s)
+        y += row_h + int(16 * s)
 
         labels.append((pad, y + line_h // 2, "ASR 参数（悬停查看说明）", "w"))
         y += line_h + int(8 * s)
@@ -684,18 +678,24 @@ class SettingsPanel:
         prompt_h = int(88 * s)
         inputs["prompt"] = (pad, y, width - pad, y + prompt_h)
         y += prompt_h + gap
-        reset_w = int(92 * s)
-        prompt_save_w = int(96 * s)
-        buttons.append((width - pad - prompt_save_w, y, width - pad, y + row_h, "prompt_save", "保存提示词"))
-        rx2 = width - pad - prompt_save_w - gap
-        buttons.append((rx2 - reset_w, y, rx2, y + row_h, "prompt_reset", "恢复默认"))
+        # Size from the real font metrics + generous padding; the old fixed
+        # 92/96*s button widths made the two labels run into each other at
+        # larger DPI scales.
+        reset_label, save_label = "恢复默认", "保存提示词"
+        label_pad_x = int(12 * s)
+        reset_w = max(int(92 * s), probe.measure(reset_label) + 2 * label_pad_x)
+        prompt_save_w = max(int(96 * s), probe.measure(save_label) + 2 * label_pad_x)
+        prompt_btn_gap = max(gap, int(10 * s))
+        buttons.append((width - pad - prompt_save_w, y, width - pad, y + row_h, "prompt_save", save_label))
+        rx2 = width - pad - prompt_save_w - prompt_btn_gap
+        buttons.append((rx2 - reset_w, y, rx2, y + row_h, "prompt_reset", reset_label))
         y += row_h + gap
         labels.append((pad, y + line_h // 2, self._notice or "", "w"))
         y += line_h + int(6 * s)
 
         gear = int(32 * s)
         buttons.append((width - pad - gear, y, width - pad, y + gear, "page_detail", "⚙"))
-        labels.append((pad, y + gear // 2, "提示：悬停 ASR 参数可查看说明", "w"))
+        labels.append((pad, y + gear // 2, "提示：悬停按钮或 ASR 参数可查看说明", "w"))
         height = y + gear + pad
         return {
             "width": width, "height": height, "buttons": buttons,

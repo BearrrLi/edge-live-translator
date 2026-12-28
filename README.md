@@ -80,6 +80,18 @@ desktop\start_desktop.bat
 3. 打开有声音的网页并播放，点工具栏 **Edge Live Translator** 图标（点一下开始，再点一下停止；换页后再点一次）。
 4. 字幕叠加在页面底部；网页全屏会遮住扩展字幕，需要全屏请用桌面版。
 
+### 全屏说明（tabCapture 限制与修复）
+
+Edge/Chrome 在使用 `chrome.tabCapture` 抓标签页音频时，有一个浏览器默认限制：网页自身的 `requestFullscreen`（B 站「全屏」按钮）只会进入**网页内全屏**，浏览器标签栏/地址栏不会隐藏；F11 不受此限制。
+
+本扩展 **v1.1.0** 在桌面版捕获（`audio=ext:tab`）时已自动处理：
+- 检测到 B 站等页面进入 fullscreen 后，用 `chrome.windows.update(windowId,{state:'fullscreen'})` 把窗口升级为**真全屏**；
+- 退出全屏（Esc / 页面退出按钮）时恢复原来的窗口状态（最大化/普通）；捕获、ASR、字幕不中断；
+- 升级后请在 `edge://extensions` 点「重新加载」；旧视频页无需刷新，捕获开始时扩展会自动补注入新脚本。
+- 兜底：按 **F11** 仍可窗口真全屏（不受 tabCapture 影响）；或把桌面版音频源切到「耳机/系统默认扬声器 loopback」，B 站原生全屏按钮也正常。
+- 浏览器内字幕（`Start-Server.bat` + 扩展）模式下，全屏时页内字幕层仍可能被遮挡；要看全屏字幕请用桌面版（悬浮窗置顶）。
+
+
 ## GPU 调度优先级（为什么字幕不再拖卡视频）
 
 当 Edge 开着**硬件加速 + 视频硬解码**、同时 CUDA ASR 在 GPU 上解码时，视频会出现周期性的帧间隔尖峰和 dropped frames（实测 23s 整句 10–12 次 >50ms、实时模式 79 次 / dropped +31）。

@@ -1,6 +1,18 @@
 (() => {
+  // Some browsers limit HTML fullscreen while tab audio is captured (tabCapture).
+  // Let the background window-fullscreen-upgrade us and restore on exit. This hook
+  // has its own guard so re-injecting the new content script on an old page adds it.
+  if (!window.__edgeLiveTranslatorFullscreenHooked) {
+    window.__edgeLiveTranslatorFullscreenHooked = true;
+    document.addEventListener("fullscreenchange", () => {
+      try {
+        chrome.runtime.sendMessage({ type: "page-fullscreen", fullscreen: !!document.fullscreenElement });
+      } catch (e) {}
+    });
+  }
   if (window.__edgeLiveTranslatorInjected) return;
   window.__edgeLiveTranslatorInjected = true;
+
 
   const MAX_LINES = 4;
   const BOX_WIDTH = 440; // fixed width keeps the box from shifting with text length

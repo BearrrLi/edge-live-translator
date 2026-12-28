@@ -1,4 +1,4 @@
-let state = { running: false, tabId: null, status: "stopped", offscreenReady: false };
+let state = { running: false, tabId: null, status: "stopped", offscreenReady: false, windowFullscreenId: null, windowFullscreenPrevState: null };
 
 const LANG_KEY = "pref_lang";
 const ENGINE_KEY = "pref_engine";
@@ -22,6 +22,8 @@ async function hydrateState() {
           state.running = !!saved.running;
           state.tabId = Number.isInteger(saved.tabId) ? saved.tabId : null;
           state.status = typeof saved.status === "string" ? saved.status : "stopped";
+          state.windowFullscreenId = Number.isInteger(saved.windowFullscreenId) ? saved.windowFullscreenId : null;
+          state.windowFullscreenPrevState = typeof saved.windowFullscreenPrevState === "string" ? saved.windowFullscreenPrevState : null;
         }
       } catch (e) {
         // storage.session unavailable: fall back to in-memory state
@@ -39,6 +41,8 @@ async function persistState() {
         running: !!state.running,
         tabId: Number.isInteger(state.tabId) ? state.tabId : null,
         status: state.status,
+        windowFullscreenId: Number.isInteger(state.windowFullscreenId) ? state.windowFullscreenId : null,
+        windowFullscreenPrevState: state.windowFullscreenPrevState || null,
       },
     });
   } catch (e) {
@@ -76,6 +80,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } else if (message.type === "offscreen-ready") {
         state.offscreenReady = true;
         sendResponse({ ok: true });
+      } else if (message.type === "page-fullscreen") {
+        await syncWindowFullscreen(sender.tab, !!message.fullscreen);
+        sendResponse({ ok: true });
       } else if (
         message.type === "subtitle" ||
         message.type === "subtitle-status" ||
@@ -104,6 +111,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   })();
   return true;
 });
+
+function restoreStateForWindow(prev) {
+  return (prev === "maximized" || prev === "fullscreen") ? prev : "normal";
+}
+
+async function leaveWindowFullscreenIfOurs() {
+  if (state.windowFullscreenId == null) return;
+  const winId = state.windowFullscreenId;
+  const prev = state.windowFullscreenPrevState;
+  state.windowFullscreenId = null;
+  state.windowFullscreenPrevState = null;
+  try { await chrome.windows.update(winId, { state: restoreStateForWindow(prev) }); } catch (e) {}
+  await persistState();
+}
+
+async function syncWindowFullscreen(tab, fullscreen) {
+  await hydrateState();
+  if (!tab || tab.windowId == null) return;
+  try {
+    if (fullscreen) {
+      if (!state.running || state.tabId !== tab.id || state.windowFullscreenId != null) return;
+      let prev = "normal";
+      try { const w = await chrome.windows.get(tab.windowId); if (w && w.state) prev = w.state; } catch (e) {}
+      state.windowFullscreenId = tab.windowId;
+      state.windowFullscreenPrevState = prev;
+      await persistState();
+      await chrome.windows.update(tab.windowId, { state: "fullscreen" });
+    } else if (state.windowFullscreenId === tab.windowId) {
+      await leaveWindowFullscreenIfOurs();
+    }
+  } catch (e) {
+    console.warn("window fullscreen sync failed:", e);
+  }
+}
 
 async function ensureOffscreen() {
   // Always rebuild from a fresh document: a stale offscreen (e.g. left over
@@ -239,6 +280,7 @@ async function stop() {
   state.status = "stopped";
   state.offscreenReady = false;
   await persistState();
+  await leaveWindowFullscreenIfOurs();
   if (tabId != null) {
     clearBadge(tabId);
     try {

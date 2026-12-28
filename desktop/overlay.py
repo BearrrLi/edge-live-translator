@@ -59,9 +59,11 @@ TARGET_LANGUAGE_CHARS = {"zh-Hans": "简", "zh-Hant": "繁", "en": "英", "ja": 
 ANIM_FRAME_MS = 16
 COLLAPSE_ANIM_S = 0.28
 PAGE_ANIM_S = 0.24
-BALL_DIAMETER = 64
-BALL_VOLUME_MIN = 7.0
-BALL_VOLUME_MAX = 24.0
+BALL_DIAMETER = 43
+BALL_VOLUME_MIN = 3.5
+BALL_VOLUME_MAX = 14.0
+# Below this normalised level there is no audible input -> hide the centre dot.
+BALL_VOLUME_DOT_MIN_LEVEL = 0.035
 
 CORNER_RADIUS = 16
 HANDLE_HIT = 34
@@ -1207,6 +1209,7 @@ class SubtitleOverlay:
         self._layer_through = False
         self._bg_input_enabled = None
         self._corner_images: dict = {}
+        self._ball_sprites: dict = {}
         self._text_item = None
         # Each entry is {"seq": int | None, "text": str, "pending": bool}. A seq
         # ties an entry to one utterance so the raw ASR text can be shown first
@@ -1275,6 +1278,7 @@ class SubtitleOverlay:
         # painted part of the ball.  Let it forward clicks to the same handlers
         # so clicking anywhere inside the ball (not only its ring/dot) expands.
         self.bg_canvas.bind("<Button-1>", self._on_press)
+        self.bg_canvas.bind("<B1-Motion>", self._on_motion)
         self.bg_canvas.bind("<ButtonRelease-1>", self._on_release)
 
         self._apply_opacity()
@@ -1384,9 +1388,36 @@ class SubtitleOverlay:
             r = int(round(r + (min(w, h) // 2 - r) * c))
         return max(0, min(int(r), min(w, h) // 2))
 
+    def _draw_ball_background_sprite(self):
+        """Anti-aliased round background for the collapsed ball."""
+        from PIL import Image, ImageDraw, ImageTk
+
+        w, h = self.width, self.height
+        key = ("bg", w, h, int(round(self.scale * 100)))
+        photo = self._ball_sprites.get(key)
+        if photo is None:
+            ss = SUPERSAMPLE
+            img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            margin = max(1.0, self.scale)
+            rgb = _hex_to_rgb(PANEL_COLOR)
+            draw.ellipse(
+                [margin * ss, margin * ss,
+                 (w - margin) * ss - 1, (h - margin) * ss - 1],
+                fill=rgb + (255,),
+            )
+            photo = ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS))
+            self._ball_sprites[key] = photo
+        return photo
+
     def _draw_background(self) -> None:
         c = self.bg_canvas
         c.delete("all")
+        if self._collapsed and getattr(self, "_anim_collapse", 0.0) >= 0.999:
+            # Final ball: anti-aliased circle (Tk arcs are jagged and stroke at
+            # the edge would clip).  Kept in the same background layer/opacity.
+            c.create_image(0, 0, anchor="nw", image=self._draw_ball_background_sprite(), tags="bg")
+            return
         inset = max(1, int(self.scale))
         radius = self._effective_radius()
         if radius > 0:
@@ -1431,26 +1462,70 @@ class SubtitleOverlay:
         self._corner_images[cache_key] = photo
         return photo
 
+    def _ball_dot_radius(self) -> float:
+        """Centre-dot radius in physical pixels; 0 means no volume -> no dot."""
+        vs = max(0.0, min(1.0, getattr(self, "_level_value", 0.0)))
+        if vs <= BALL_VOLUME_DOT_MIN_LEVEL:
+            return 0.0
+        rmin = BALL_VOLUME_MIN * self.scale
+        rmax = BALL_VOLUME_MAX * self.scale
+        return rmin + (rmax - rmin) * (vs ** 0.65)
+
+    def _ball_chrome_sprite(self, dot_radius: float):
+        """Anti-aliased white ring + optional centre dot for the collapsed ball."""
+        from PIL import Image, ImageDraw, ImageTk
+
+        w, h = self.width, self.height
+        lw = max(3, int(HANDLE_THICKNESS * self.scale))
+        dot_key = int(round(max(0.0, dot_radius) * 2))
+        key = ("ring", w, h, lw, dot_key)
+        photo = self._ball_sprites.get(key)
+        if photo is None:
+            ss = SUPERSAMPLE
+            img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            cx, cy = w / 2.0, h / 2.0
+            # Leave a clear margin so the outer half of the stroke is never
+            # clipped at the top/bottom/left/right window edges.
+            margin = max(1.0, self.scale)
+            outer = min(w, h) / 2.0 - margin
+            draw.ellipse(
+                [(cx - outer) * ss, (cy - outer) * ss,
+                 (cx + outer) * ss - 1, (cy + outer) * ss - 1],
+                outline=(255, 255, 255, 255), width=lw * ss,
+            )
+            if dot_key > 0:
+                r = dot_key / 2.0
+                draw.ellipse(
+                    [(cx - r) * ss, (cy - r) * ss,
+                     (cx + r) * ss - 1, (cy + r) * ss - 1],
+                    fill=(255, 255, 255, 255),
+                )
+            photo = ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS))
+            self._ball_sprites[key] = photo
+        return photo
+
     def _draw_chrome(self) -> None:
         c = self.canvas
         c.delete("chrome")
         w, h = self.width, self.height
         inset = max(1, int(self.scale))
         anim = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
-        if anim > 0.001:
-            # Collapse transition / collapsed ball: a white ring with the same
+        if anim >= 0.999 and self._collapsed:
+            image = self._ball_chrome_sprite(self._ball_dot_radius())
+            c.create_image(0, 0, anchor="nw", image=image, tags="chrome")
+            return
+        if anim > 0.001:            # Collapse transition / collapsed ball: a white ring with the same
             # thickness as the normal white frame handles, on the normal
             # transparent background.  A centre ball follows the input level.
+            lw = max(3, int(HANDLE_THICKNESS * self.scale))
+            ring_inset = max(2, int(round(lw / 2.0)) + 1)
             _draw_round_rect(
-                c, inset, inset, w - inset, h - inset,
-                self._effective_radius(), None, "#ffffff",
-                max(3, int(HANDLE_THICKNESS * self.scale)), "chrome",
+                c, ring_inset, ring_inset, w - ring_inset, h - ring_inset,
+                self._effective_radius(), None, "#ffffff", lw, "chrome",
             )
             if anim > 0.30:
-                vs = max(0.0, min(1.0, self._level_value))
-                rmin = BALL_VOLUME_MIN * self.scale
-                rmax = BALL_VOLUME_MAX * self.scale
-                vr = (rmin + (rmax - rmin) * (vs ** 0.65)) * min(1.0, (anim - 0.30) / 0.70)
+                vr = self._ball_dot_radius() * min(1.0, (anim - 0.30) / 0.70)
                 if vr > 1.0:
                     cx, cy = w / 2.0, h / 2.0
                     c.create_oval(
@@ -2000,6 +2075,14 @@ class SubtitleOverlay:
         dx, dy = event.x_root - sx, event.y_root - sy
         if abs(dx) < 3 and abs(dy) < 3:
             return
+        if kind == "ball":
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, min(ox + dx, max(0, sw - ow)))
+            y = max(0, min(oy + dy, max(0, sh - oh)))
+            self.x, self.y = int(x), int(y)
+            self._apply_geometry()
+            return
         if kind == "move":
             x, y, w, h = ox + dx, oy + dy, ow, oh
         else:
@@ -2036,13 +2119,17 @@ class SubtitleOverlay:
             return
         kind, detail = mode
         moved = abs(event.x_root - start[0]) >= 3 or abs(event.y_root - start[1]) >= 3
+        if kind == "ball":
+            if moved:
+                self._finish_ball_drag()
+            else:
+                self._start_expand()
+            return
         if moved:
             self._raise_layers()
             self._save_geometry()
             return
-        if kind == "ball":
-            self._start_expand()
-        elif kind == "move" and self._in_top_bar(event.y):
+        if kind == "move" and self._in_top_bar(event.y):
             self.toggle_settings()
         elif kind == "resize" and detail == "nw":
             # single click on the top-left white line collapses to the ball
@@ -2050,6 +2137,34 @@ class SubtitleOverlay:
         elif kind == "resize" and detail == "ne":
             # single click on the top-right corner line quits the whole app
             self.root.destroy()
+
+    def _expanded_geometry_for_ball(self):
+        """Expanded geometry centred on the (possibly dragged) ball."""
+        base = self._expanded_geom or (self.x, self.y, self.width, self.height)
+        ew = max(self.min_width, int(base[2]))
+        eh = max(self.min_height, int(base[3]))
+        cx = self.x + self.width // 2
+        cy = self.y + self.height // 2
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        ex = max(0, min(cx - ew // 2, max(0, sw - ew)))
+        ey = max(0, min(cy - eh // 2, max(0, sh - eh)))
+        return (ex, ey, ew, eh)
+
+    def _finish_ball_drag(self) -> None:
+        geom = self._expanded_geometry_for_ball()
+        self._expanded_geom = geom
+        self._raise_layers()
+        if self.on_settings_change is None:
+            return
+        try:
+            self.on_settings_change(
+                "win_geometry",
+                {"x": int(geom[0]), "y": int(geom[1]),
+                 "width": int(geom[2]), "height": int(geom[3])},
+            )
+        except Exception:
+            pass
 
     def _save_geometry(self) -> None:
         """Remember the window shape after a drag or resize."""

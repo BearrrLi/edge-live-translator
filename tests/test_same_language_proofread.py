@@ -156,3 +156,43 @@ def test_overlay_effective_radius_morphs_to_circle_when_collapsing():
     ov.frame_style = "borderless"
     ov._anim_collapse = 0.0
     assert ov._effective_radius() == 0
+
+
+def test_ball_dot_is_hidden_without_volume_and_grows_with_level():
+    import overlay
+    ov = object.__new__(overlay.SubtitleOverlay)
+    ov.scale = 1.25
+    ov._level_value = 0.0
+    assert ov._ball_dot_radius() == 0.0  # no volume -> no centre dot
+    ov._level_value = overlay.BALL_VOLUME_DOT_MIN_LEVEL * 0.5
+    assert ov._ball_dot_radius() == 0.0
+    ov._level_value = 0.5
+    mid = ov._ball_dot_radius()
+    ov._level_value = 1.0
+    high = ov._ball_dot_radius()
+    assert 0.0 < mid < high
+    assert high <= overlay.BALL_VOLUME_MAX * ov.scale + 1e-6
+    # New ball is about one third smaller than the original 64-unit one.
+    assert overlay.BALL_DIAMETER <= 44
+
+
+def test_expanded_geometry_is_centred_on_dragged_ball():
+    from types import SimpleNamespace
+    from overlay import SubtitleOverlay
+    ov = object.__new__(SubtitleOverlay)
+    ov.scale = 1.25
+    ov.min_width = 350
+    ov.min_height = 100
+    ov._expanded_geom = (485, 968, 1695, 249)
+    ov.root = SimpleNamespace(winfo_screenwidth=lambda: 2560, winfo_screenheight=lambda: 1440)
+    ov.width = ov.height = 54
+    ov.x, ov.y = 973, 573  # ball centre 1000, 600
+    g = ov._expanded_geometry_for_ball()
+    assert g[2:] == (1695, 249)
+    assert g[0] + g[2] // 2 == 1000
+    assert g[1] + g[3] // 2 == 600
+    # Dragged to a screen edge: the expanded box stays on screen.
+    ov.x, ov.y = 0, 0
+    g = ov._expanded_geometry_for_ball()
+    assert g[0] == 0 and g[1] == 0
+    assert g[2:] == (1695, 249)

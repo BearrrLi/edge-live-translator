@@ -60,10 +60,16 @@ ANIM_FRAME_MS = 16
 COLLAPSE_ANIM_S = 0.28
 PAGE_ANIM_S = 0.24
 BALL_DIAMETER = 43
-BALL_VOLUME_MIN = 3.5
-BALL_VOLUME_MAX = 14.0
+BALL_VOLUME_MIN = 2.8
+BALL_VOLUME_MAX = 14.5
+# Level mapping / dynamics.  Normalised level = (RMS - floor) / span; the span
+# is tuned so ordinary speech (RMS ~0.03-0.06) already sweeps most of the dot.
+BALL_LEVEL_RMS_FLOOR = 0.0015
+BALL_LEVEL_RMS_SPAN = 0.050
+BALL_LEVEL_ATTACK = 0.80   # per 60fps frame when getting louder
+BALL_LEVEL_RELEASE = 0.35  # per 60fps frame when getting quieter
 # Below this normalised level there is no audible input -> hide the centre dot.
-BALL_VOLUME_DOT_MIN_LEVEL = 0.035
+BALL_VOLUME_DOT_MIN_LEVEL = 0.025
 
 CORNER_RADIUS = 16
 HANDLE_HIT = 34
@@ -1469,7 +1475,7 @@ class SubtitleOverlay:
             return 0.0
         rmin = BALL_VOLUME_MIN * self.scale
         rmax = BALL_VOLUME_MAX * self.scale
-        return rmin + (rmax - rmin) * (vs ** 0.65)
+        return rmin + (rmax - rmin) * (vs ** 0.55)
 
     def _ball_chrome_sprite(self, dot_radius: float):
         """Anti-aliased white ring + optional centre dot for the collapsed ball."""
@@ -1939,9 +1945,11 @@ class SubtitleOverlay:
             value = float(rms)
         except (TypeError, ValueError):
             return
-        # Observed speech RMS ~0.04-0.06, peaks ~0.2; map to 0..1 so normal
-        # dialogue already gives a clearly grown centre ball.
-        self._level_target = max(0.0, min(1.0, (value - 0.002) / 0.065))
+        # Observed speech RMS ~0.04-0.06; the tighter span makes small changes
+        # in loudness move the centre dot visibly (quick, sensitive response).
+        self._level_target = max(
+            0.0, min(1.0, (value - BALL_LEVEL_RMS_FLOOR) / BALL_LEVEL_RMS_SPAN)
+        )
         self._level_updated_at = time.monotonic()
 
     def _begin_geom_anim(self, target, target_collapsed: bool) -> None:
@@ -1979,6 +1987,13 @@ class SubtitleOverlay:
         self._begin_geom_anim(target, False)
         self._apply_opacity()
 
+    def _advance_level(self) -> float:
+        """One 60fps volume step: fast attack, still-quick release."""
+        target = self._level_target
+        cur = self._level_value
+        k = BALL_LEVEL_ATTACK if target > cur else BALL_LEVEL_RELEASE
+        return cur + (target - cur) * k
+
     def _anim_tick(self) -> None:
         try:
             # If audio stops arriving (paused capture / disconnected extension),
@@ -2012,15 +2027,16 @@ class SubtitleOverlay:
             elif self._collapsed:
                 target = self._level_target
                 cur = self._level_value
-                k = 0.45 if target > cur else 0.12
-                new = cur + (target - cur) * k
+                new = self._advance_level()
                 if abs(new - cur) > 0.0008:
                     self._level_value = new
                     self._draw_chrome()
                 else:
                     self._level_value = target
             else:
-                self._level_value += (self._level_target - self._level_value) * 0.2
+                # Keep the smoothed level roughly current while expanded so
+                # re-collapsing reacts immediately to the live loudness.
+                self._level_value = self._advance_level()
         except tk.TclError:
             pass
         finally:

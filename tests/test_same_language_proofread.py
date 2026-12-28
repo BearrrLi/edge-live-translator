@@ -196,3 +196,32 @@ def test_expanded_geometry_is_centred_on_dragged_ball():
     g = ov._expanded_geometry_for_ball()
     assert g[0] == 0 and g[1] == 0
     assert g[2:] == (1695, 249)
+
+
+def test_ball_volume_dynamics_are_more_sensitive():
+    import overlay
+    ov = object.__new__(overlay.SubtitleOverlay)
+    ov.scale = 1.25
+    ov._level_value = 0.0
+    ov._level_target = 0.0
+    ov._level_updated_at = 0.0
+    # Ordinary speech now sweeps most of the dot instead of sitting mid-range.
+    ov.set_level(0.04)
+    assert ov._level_target >= 0.70
+    # Attack reacts within the first 60fps frame (old factor was 0.45).
+    ov._level_value = 0.0
+    first = ov._advance_level()
+    assert first >= 0.60
+    # Release falls much faster too, while still smooth (old factor 0.12).
+    ov._level_value = 1.0
+    ov._level_target = 0.0
+    assert ov._advance_level() <= 0.70
+    # Three quick frames at most of the way to target: visibly responsive.
+    ov._level_value = 0.0
+    ov._level_target = 0.8
+    for _ in range(3):
+        ov._level_value = ov._advance_level()
+    assert ov._level_value >= 0.79
+    # The dot range itself was widened a little for more visible travel.
+    ov._level_value = 0.80
+    assert ov._ball_dot_radius() > 12.0

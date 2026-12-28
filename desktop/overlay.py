@@ -1438,15 +1438,29 @@ class SubtitleOverlay:
             img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
             draw = ImageDraw.Draw(img)
             margin = max(1.0, self.scale)
+            lw = max(3, int(HANDLE_THICKNESS * self.scale))
+            outer = min(w, h) / 2.0 - margin
+            fill_r = max(0.5, outer - lw / 2.0)  # fill edge == ring centreline
             rgb = _hex_to_rgb(PANEL_COLOR)
+            cx, cy = w / 2.0, h / 2.0
             draw.ellipse(
-                [margin * ss, margin * ss,
-                 (w - margin) * ss - 1, (h - margin) * ss - 1],
+                [(cx - fill_r) * ss, (cy - fill_r) * ss,
+                 (cx + fill_r) * ss - 1, (cy + fill_r) * ss - 1],
                 fill=rgb + (255,),
             )
-            photo = ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS))
+            photo = ImageTk.PhotoImage(img.resize((w, h), Image.BOX))
             self._ball_sprites[key] = photo
         return photo
+
+    def _frame_inset(self) -> int:
+        """Inset so the white frame is centred on the background edge.
+
+        The fill ends at this inset and the frame centreline is at the same
+        line; ceil(lw/2)+1 also keeps the outer half of the stroke inside the
+        window (the old 1px edge clipped it).  At 125% DPI: lw=5, inset=4.
+        """
+        lw = max(3, int(HANDLE_THICKNESS * self.scale))
+        return max(2, int(math.ceil(lw / 2.0)) + 1)
 
     def _draw_background(self) -> None:
         c = self.bg_canvas
@@ -1456,8 +1470,11 @@ class SubtitleOverlay:
             # the edge would clip).  Kept in the same background layer/opacity.
             c.create_image(0, 0, anchor="nw", image=self._draw_ball_background_sprite(), tags="bg")
             return
-        inset = max(1, int(self.scale))
+        inset = self._frame_inset()
         radius = self._effective_radius()
+        anim = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
+        if anim > 0.001:
+            radius = min(radius, max(0, min(self.width, self.height) // 2 - inset))
         if radius > 0:
             _draw_round_rect(
                 c, inset, inset, self.width - inset, self.height - inset,
@@ -1495,7 +1512,7 @@ class SubtitleOverlay:
             "sw": (90, 180),
         }[quadrant]
         draw.arc(box, start=angles[0], end=angles[1], fill=(255, 255, 255, 255), width=lw * s)
-        small = img.resize((span, span), Image.LANCZOS)
+        small = img.resize((span, span), Image.BOX)
         photo = ImageTk.PhotoImage(small)
         self._corner_images[cache_key] = photo
         return photo
@@ -1539,14 +1556,14 @@ class SubtitleOverlay:
                      (cx + r) * ss - 1, (cy + r) * ss - 1],
                     fill=(255, 255, 255, 255),
                 )
-            photo = ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS))
+            photo = ImageTk.PhotoImage(img.resize((w, h), Image.BOX))
             self._ball_sprites[key] = photo
         return photo
 
     def _draw_chrome(self) -> None:
         c = self.canvas
         w, h = self.width, self.height
-        inset = max(1, int(self.scale))
+        inset = self._frame_inset()
         anim = max(0.0, min(1.0, getattr(self, "_anim_collapse", 0.0)))
         if anim >= 0.999 and self._collapsed:
             # Steady ball: only swap the cached image on the existing canvas
@@ -1570,10 +1587,14 @@ class SubtitleOverlay:
             # thickness as the normal white frame handles, on the normal
             # transparent background.  A centre ball follows the input level.
             lw = max(3, int(HANDLE_THICKNESS * self.scale))
-            ring_inset = max(2, int(round(lw / 2.0)) + 1)
+            ring_inset = self._frame_inset()
+            ring_radius = min(
+                self._effective_radius(),
+                max(0, min(w, h) // 2 - ring_inset),
+            )
             _draw_round_rect(
                 c, ring_inset, ring_inset, w - ring_inset, h - ring_inset,
-                self._effective_radius(), None, "#ffffff", lw, "chrome",
+                ring_radius, None, "#ffffff", lw, "chrome",
             )
             if anim > 0.30:
                 vr = self._ball_dot_radius() * min(1.0, (anim - 0.30) / 0.70)

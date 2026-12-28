@@ -64,13 +64,16 @@ BALL_DIAMETER = 43
 BALL_VOLUME_MIN = 2.8
 BALL_VOLUME_MAX = 14.5
 # Volume mapping: dB scale over a wide speech range.  -38 dB (~0.013) is the
-# floor, -16 dB (~0.16) is full scale; ambient / music stays small, and normal
-# dialogue sits mid-range instead of pinning the dot to the edge.
+# floor, -22 dB (~0.079) is full scale; ambient / music stays small, normal
+# dialogue sits around 27-32px, and loud syllables reach the top (~0.08 RMS);
+# the old -16 dB ceiling was almost never reached in real videos.
 BALL_LEVEL_DB_FLOOR = -38.0
-BALL_LEVEL_DB_CEIL = -16.0
-# Critically-ish damped spring at 60fps: continuous glide instead of stepping.
-BALL_LEVEL_OMEGA = 30.0
-BALL_LEVEL_ZETA = 0.92
+BALL_LEVEL_DB_CEIL = -22.0
+# Slightly slowed, damped spring at 60fps (was omega 30 / zeta 0.92): a softer
+# glide without lag.  First frame is ~17% of the target (was 25%); release is
+# gentler too, but still reaches zero in about 0.25s.
+BALL_LEVEL_OMEGA = 25.0
+BALL_LEVEL_ZETA = 0.95
 BALL_LEVEL_DT = 1.0 / 60.0
 # Below this normalised level there is no audible input -> hide the centre dot.
 BALL_VOLUME_DOT_MIN_LEVEL = 0.05
@@ -1994,8 +1997,9 @@ class SubtitleOverlay:
             value = float(rms)
         except (TypeError, ValueError):
             return
-        # dB scale: -38 dB floor .. -16 dB full scale.  This spreads normal
-        # speech over most of the travel without letting it pin at the edge.
+        # dB scale: -38 dB floor .. -22 dB full scale.  Loud syllables reach
+        # the top; normal speech 0.04-0.08 stays around 27-32px instead of
+        # constantly pinning at the edge.
         db = 20.0 * math.log10(max(value, 1e-6))
         self._level_target = max(
             0.0,

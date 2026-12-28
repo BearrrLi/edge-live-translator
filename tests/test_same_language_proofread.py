@@ -126,6 +126,7 @@ def test_overlay_same_language_mode_and_new_language_setter():
 
 
 def test_overlay_level_mapping_makes_ball_grow_with_audio_and_fall_on_silence():
+    import overlay
     from overlay import SubtitleOverlay
     ov = object.__new__(SubtitleOverlay)
     ov._collapsed = True
@@ -134,18 +135,44 @@ def test_overlay_level_mapping_makes_ball_grow_with_audio_and_fall_on_silence():
     ov._level_updated_at = 0.0
     ov.set_level(0.0)
     assert ov._level_target == 0.0
-    # New dB curve: quiet 0.04 stays mid-range, 0.10 is high but not pinned.
+    # dB ceiling -22: 0.04 stays mid-range, 0.07 is high, 0.08 reaches the top.
     ov.set_level(0.04)
     mid = ov._level_target
-    assert 0.35 < mid < 0.60
-    ov.set_level(0.10)
+    assert 0.55 < mid < 0.72
+    ov.set_level(0.07)
+    high = ov._level_target
+    assert 0.88 < high < 1.0
+    ov.set_level(0.08)
     louder = ov._level_target
-    assert 0.75 < louder < 0.95
-    assert louder > mid
+    assert louder == 1.0
+    assert louder > high > mid
+    # At that target the white dot really reaches its maximum diameter.
+    ov.scale = 1.25
+    ov._level_value = louder
+    assert abs(ov._ball_dot_radius() - overlay.BALL_VOLUME_MAX * 1.25) < 1e-6
     ov.set_level(0.20)
     assert ov._level_target == 1.0
     ov.set_level(0.0)
     assert ov._level_target == 0.0
+
+def test_loud_speech_reaches_full_ball_dot_with_softened_spring():
+    import overlay
+    ov = object.__new__(overlay.SubtitleOverlay)
+    ov.scale = 1.25
+    ov._collapsed = True
+    ov._animating = False
+    ov._level_value = 0.0
+    ov._level_target = 0.0
+    ov._level_velocity = 0.0
+    ov._level_updated_at = 0.0
+    # RMS 0.08 is full scale now; 18 frames (0.3s) of a loud syllable should
+    # visibly reach the ball's maximum dot instead of stalling short.
+    ov.set_level(0.08)
+    assert ov._level_target == 1.0
+    for _ in range(18):
+        ov._level_value = ov._advance_level()
+    assert ov._level_value >= 0.99
+    assert ov._ball_dot_radius() >= overlay.BALL_VOLUME_MAX * 1.25 * 0.995
 
 def test_overlay_effective_radius_morphs_to_circle_when_collapsing():
     from overlay import SubtitleOverlay
@@ -215,11 +242,11 @@ def test_ball_volume_dynamics_use_a_smooth_spring_and_ignore_expanded_state():
     ov._level_target = 0.0
     ov._level_velocity = 0.0
     ov._level_updated_at = 0.0
-    # Spring attack: first 60fps frame is a small step, not an instant jump;
-    # ~14 frames later it has smoothly reached ~90% of the target.
+    # Softened spring (omega=25, zeta=0.95): first 60fps frame is ~17% of
+    # the target, and ~14 frames later it has smoothly reached ~98%.
     ov._level_target = 0.6
     first = ov._advance_level()
-    assert 0.05 < first < 0.30
+    assert 0.08 < first < 0.20
     ov._level_value = first
     for _ in range(13):
         ov._level_value = ov._advance_level()

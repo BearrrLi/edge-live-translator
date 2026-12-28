@@ -197,7 +197,7 @@ class Telemetry:
         if counters.get("translation_retry_ok"):
             pieces.append("重试后成功 %d 条" % counters["translation_retry_ok"])
         if counters.get("fallback_qwen_ok"):
-            pieces.append("Qwen 降级成功 %d 条" % counters["fallback_qwen_ok"])
+            pieces.append("本地模型（混元）降级成功 %d 条" % counters["fallback_qwen_ok"])
         prefix = "[%s 指标]" % self.source
         return prefix + " " + "；".join(pieces) if pieces else prefix + " 暂无样本"
 

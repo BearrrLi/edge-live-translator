@@ -217,8 +217,28 @@ def update_config_file(key: str, value) -> None:
         log(f"写入 config.json 失败: {exc}")
 
 
+def engine_display_name(engine_name: str, local_model: str = "") -> str:
+    """User-facing translation-engine name.
+
+    The internal key for the local engine is still ``qwen`` for settings/config
+    compatibility, but the configured local model is HY-MT1.5-1.8B (Tencent
+    Hunyuan MT).  Logs must not print the stale key as if it were Qwen.
+    """
+    name = str(engine_name or "").strip().lower()
+    if name == "qwen":
+        model = str(local_model or "").strip()
+        low = model.lower()
+        if low.startswith(("hy-mt", "hunyuan")):
+            label = model.upper() if low == "hy-mt1.5-1.8b" else model
+            return f"本地模型（混元 {label}）"
+        return f"本地模型（{model}）" if model else "本地模型"
+    if name == "deepseek":
+        return "DeepSeek"
+    return name or "DeepSeek"
+
+
 class SyncTranslator:
-    """Blocking DeepSeek / local Qwen translator (same prompts as the web backend)."""
+    """Blocking DeepSeek / local Hunyuan translator (legacy engine key: qwen)."""
 
     def __init__(self, config) -> None:
         from openai import OpenAI
@@ -1203,6 +1223,7 @@ def main() -> None:
     config.audio_device = audio_device
     win_geometry = settings.get("win_geometry")
     config.translator = engine
+    log(f"翻译引擎：{engine_display_name(engine, config.qwen_model)}")
 
     ui_queue: queue.Queue = queue.Queue()
 
@@ -1259,7 +1280,7 @@ def main() -> None:
         save_settings(settings)
         if key == "engine":
             config.translator = str(value)
-            log(f"翻译引擎切换为 {value}")
+            log(f"翻译引擎切换为 {engine_display_name(str(value), config.qwen_model)}")
             threading.Thread(
                 target=sync_ollama, args=(str(value),), daemon=True
             ).start()

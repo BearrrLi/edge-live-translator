@@ -113,3 +113,11 @@ def test_desktop_chinese_only_source_skips_translation_without_han_letters(tmp_p
     cfg.languages = ['zh', 'ja']
     assert tr.translate('12345', context=[]) == '你好'
     assert len(called) == 1
+
+def test_engine_display_name_shows_hunyuan_not_stale_qwen_key():
+    local = main.engine_display_name("qwen", "hy-mt1.5-1.8b")
+    assert local == "本地模型（混元 HY-MT1.5-1.8B）"
+    assert "qwen" not in local.lower()
+    assert main.engine_display_name("qwen", "qwen2.5:3b") == "本地模型（qwen2.5:3b）"
+    assert main.engine_display_name("deepseek", "hy-mt1.5-1.8b") == "DeepSeek"
+    assert main.engine_display_name("", "hy-mt1.5-1.8b") == "DeepSeek"
